@@ -15,11 +15,34 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Configure
+      - name: Configure (Default Release)
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release
 
-      - name: Build
+      - name: Build (Default Release)
         run: cmake --build build -j"$(sysctl -n hw.ncpu)"
 
-      - name: Run pure-C++20 host & invariant tests
-        run: ctest --test-dir build -R '^(test_host_core|test_host_speculation|test_v2_invariants|python_syntax)$' --output-on-failure
+      - name: Run pure-C++20 host, invariant & dynamic-quant CPU tests
+        run: ctest --test-dir build -R '^(test_host_core|test_host_speculation|test_v2_invariants|test_dynamic_quant_cpu|python_syntax)$' --output-on-failure
+
+      - name: Configure (Public Frameworks Only)
+        run: cmake -B build-public -DCMAKE_BUILD_TYPE=Release -DMOMETAL_PUBLIC_FRAMEWORKS_ONLY=ON
+
+      - name: Build (Public Frameworks Only)
+        run: cmake --build build-public -j"$(sysctl -n hw.ncpu)"
+
+      - name: Run pure-C++20 tests (Public Frameworks Only)
+        run: ctest --test-dir build-public -R '^(test_host_core|test_host_speculation|test_v2_invariants|test_dynamic_quant_cpu|python_syntax)$' --output-on-failure
+
+      - name: Audit public-frameworks binary
+        run: |
+          set -euo pipefail
+          if LC_ALL=C grep -a -E -q 'PrivateFrameworks|AppleNeuralEngine|_ANEDeviceInfo|aneArchitectureType|com\.apple\.aned|csr_get_active_config' build-public/mometal; then
+            echo "FAIL: private framework reference found in build-public/mometal" >&2
+            exit 1
+          fi
+          FOREIGN_LIBS="$(otool -L build-public/mometal | tail -n +2 | awk '{print $1}' | grep -v -E '^(/System/Library/|/usr/lib/)' || true)"
+          if [ -n "$FOREIGN_LIBS" ]; then
+            echo "FAIL: non-system library linkage in build-public/mometal: $FOREIGN_LIBS" >&2
+            exit 1
+          fi
+          ./build-public/mometal --version
