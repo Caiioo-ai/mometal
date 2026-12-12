@@ -20,6 +20,7 @@
 
 #include "json.hpp"
 #include "model_spec.hpp"
+#include "qwen4_hc_dispatch.hpp"
 #include "radix_kv.hpp"
 #include "sampler.hpp"
 #include "suffix_cache.hpp"
@@ -1135,6 +1136,34 @@ bool test_model_spec_regressions() {
     return true;
 }
 
+bool test_hc_dispatch() {
+    using namespace q4m::hc_detail;
+    // Simulate a fully capable device and then remove individual widths from each projection.
+    bool available[HC_COUNT];
+    std::fill_n(available, HC_COUNT, true);
+    auto has = [&](int role, bool) { return available[role]; };
+    CHECK(hc_small_rows(4, true, has) == 4, "keep native width");
+    available[HC_DOWNV_C4] = hc_fits(HC_DOWNV_C4, false, 0, 384, 512);
+    CHECK(hc_small_rows(4, true, has) == 3, "skip capped combine kernel");
+    CHECK(hc_small_rows(4, false, has) == 4, "final kernel is independent");
+    available[HC_UPV3] = hc_fits(HC_UPV3, true, 0, 224, 256);
+    CHECK(hc_small_rows(4, true, has) == 2, "both projections must fit");
+    CHECK(hc_fits(HC_DOWNV_C2, true, 0, 512, 512), "exact limit is legal");
+    available[HC_DOWNV_C2] = hc_fits(HC_DOWNV_C2, false, 0, 448, 512);
+    CHECK(hc_small_rows(4, true, has) == 1, "fall back to decode");
+    CHECK(hc_small_rows(2, false, has) == 2, "respect remaining rows");
+    for (int role : {HC_DOWNV_C1, HC_DOWNV_F1, HC_UPV1, HC_DOWN_C8}) {
+        bool rejected = false;
+        try {
+            hc_fits(role, false, 1, 0, 256);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        CHECK(rejected, "required role %d must reject an insufficient limit", role);
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1169,6 +1198,8 @@ int main() {
     run("4.  SuffixCache arena isolation, non-periodic, Mode-2 & prefix dedup", test_suffix_cache_regressions);
     run("5.  BetaGeomHazardEstimator & SubmodularTreeDP regressions", test_hazard_and_dp_regressions);
     run("6.  CLI model_spec resolution, traversal rejection & default_model_id", test_model_spec_regressions);
+
+    run("7.  Qwen4 HyperConn pipeline limits and block selection", test_hc_dispatch);
 
     std::printf("=== CPU Summary: %d PASSED, %d FAILED ===\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

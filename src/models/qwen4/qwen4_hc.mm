@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 
 #include "qwen4_parts.hpp"
+#include "qwen4_hc_dispatch.hpp"
 #include "mometal_fc.h"
 #include "compute_pass.hpp"
 #include "metal_bind.hpp"
@@ -20,7 +21,7 @@ namespace q4m {
 
 namespace {
 
-constexpr uint32_t HC_MAX_MR = 4u;
+using namespace hc_detail;
 
 struct HcShape {
     uint32_t D = 2048;
@@ -38,19 +39,6 @@ struct HcTune {
     uint32_t mm_target_tgs = 512;
     uint32_t mm_target_tgs_s = 256;
     uint32_t mm_min_steps = 4;
-};
-
-enum HcRole : int {
-    HC_TILE = 0, HC_INJECT,
-    HC_DOWNV_C1, HC_DOWNV_C2, HC_DOWNV_C3, HC_DOWNV_C4,
-    HC_DOWNV_F1, HC_DOWNV_F2, HC_DOWNV_F3, HC_DOWNV_F4,
-    HC_UPV1, HC_UPV2, HC_UPV3, HC_UPV4,
-    HC_NORM_C, HC_NORM_F, HC_DOWN_MM_S, HC_REDUCE, HC_UP_MM_S,
-    HC_NORM_CI,
-    HC_DOWN_T, HC_UP_T,
-    HC_NORM_M8, HC_NORM_CI8, HC_DOWN_C8, HC_DOWN_F8, HC_UP_M8,
-    HC_DOWN_T288_C8, HC_DOWN_T288_F8, HC_UP_T288_M8,
-    HC_COUNT
 };
 
 struct HcGrid { uint32_t x = 1, y = 1, z = 1, threads = 32; };
@@ -165,6 +153,7 @@ struct HyperConn::Impl {
     HcShape shape;
     HcTune tune;
     uint32_t small_max = 2u;
+    uint32_t small_block = HC_MAX_MR;   // rows per small-path dispatch at most (MOMETAL_HC_SMALL_BLOCK)
     id<MTLDevice> dev = nil;
     id<MTLLibrary> lib = nil;
     uint32_t hc_cap = 4u, ni_cap = 8u, up_ks = 4u;
@@ -172,6 +161,7 @@ struct HyperConn::Impl {
     mutable std::unordered_map<uint64_t, id<MTLComputePipelineState>> dyn_pso;
     id<MTLBuffer> a = nil, rinv = nil, n = nil, part = nil, inj_dummy = nil;
 
+    // Cache nil for small multi-row pipelines that exceed the compiled threadgroup limit.
     id<MTLComputePipelineState> get_pso(int role, bool al, uint32_t qs) const {
         if (qs == 0u || role == HC_TILE || role == HC_INJECT || role == HC_REDUCE ||
             role == HC_NORM_F || role == HC_NORM_M8 || role == HC_NORM_CI8 ||
@@ -219,9 +209,7 @@ struct HyperConn::Impl {
             return pso[al ? 1 : 0][role];
         }
         const HcGrid g = hc_grid(role, shape, tune, 1);
-        if (p == nil || [p maxTotalThreadsPerThreadgroup] < g.threads) {
-            throw std::runtime_error("HyperConn: dynamic quant pipeline failed threadgroup size check");
-        }
+        if (!hc_fits(role, al, qs, [p maxTotalThreadsPerThreadgroup], g.threads)) p = nil;
         dyn_pso.emplace(key, p);
         return p;
     }
@@ -260,8 +248,10 @@ struct HyperConn::Impl {
         const uint32_t qs_d = w.down.scheme_code(), qs_u = w.up.scheme_code();
         id<MTLBuffer> inj = combine ? inject : inj_dummy;
         if (M <= small_max) {
-            for (uint32_t m0 = 0; m0 < M; m0 += HC_MAX_MR) {
-                const uint32_t mr = std::min<uint32_t>(HC_MAX_MR, M - m0);
+            for (uint32_t m0 = 0, mr = 0; m0 < M; m0 += mr) {
+                mr = hc_small_rows(std::min(small_block, M - m0), combine, [&](int role, bool down) {
+                    return get_pso(role, down ? al_d : al_u, down ? qs_d : qs_u) != nil;
+                });
                 const int down = (combine ? HC_DOWNV_C1 : HC_DOWNV_F1) + static_cast<int>(mr - 1);
                 const size_t h_off = static_cast<size_t>(m0) * K * 4u;
                 const size_t i_off = combine ? static_cast<size_t>(m0) * d.HC * 4u : 0u;
@@ -339,10 +329,16 @@ HyperConn::~HyperConn() = default;
 
 void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
     Impl& I = *impl_;
+    // Dynamic specializations and unavailable roles belong to this device and shape.
+    I.dyn_pso.clear();
+    I.small_max = 2u;
+    I.small_block = HC_MAX_MR;
     I.d = d;
     I.dev = dev;
     I.shape = HcShape{d.D, d.HC, d.R};
     if (const char* e = std::getenv("MOMETAL_HC_SMALL_MAX")) I.small_max = static_cast<uint32_t>(std::strtoul(e, nullptr, 10));
+    if (const char* e = std::getenv("MOMETAL_HC_SMALL_BLOCK"))
+        I.small_block = std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(e, nullptr, 10)), 1u, HC_MAX_MR);
     std::string why;
     if (!hc_supported(I.shape, I.tune, &why)) throw std::invalid_argument("HyperConn::init: " + why);
     @autoreleasepool {
@@ -415,10 +411,11 @@ void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
     }
     for (int al = 0; al < 2; ++al)
         for (int r = 0; r < HC_COUNT; ++r) {
-            if (I.pso[al][r] == nil) continue;
+            // Tile288 is optional as a set and was checked above.
+            if (r >= HC_DOWN_T288_C8 && r <= HC_UP_T288_M8) continue;
             const HcGrid g = hc_grid(r, I.shape, I.tune, 1);
-            if ([I.pso[al][r] maxTotalThreadsPerThreadgroup] < g.threads)
-                throw std::runtime_error("HyperConn::init: pipeline allows fewer threads per threadgroup than its dispatch");
+            if (!hc_fits(r, al != 0, 0u, [I.pso[al][r] maxTotalThreadsPerThreadgroup], g.threads))
+                I.pso[al][r] = nil;
         }
     const size_t rows = std::max<uint32_t>(d.max_rows, 1u);
     const MTLResourceOptions opt = MTLResourceStorageModePrivate;

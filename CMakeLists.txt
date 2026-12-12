@@ -486,6 +486,14 @@ if(BUILD_TESTING)
     add_test(NAME test_qwen4_qsa_layer COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_qsa_test.sh" $<TARGET_FILE:test_qwen4_qsa>)
     set_tests_properties(test_qwen4_qsa_layer PROPERTIES SKIP_REGULAR_EXPRESSION ": skipped ")
 
+    # Qwen4 hyper-connection small path on every row-block width (a GPU that cannot run the 2..4-row kernels at their
+    # threadgroup size takes narrower blocks) against a CPU float64 reference; synthetic weights, no model needed.
+    add_executable(test_qwen4_hc_small tests/test_qwen4_hc_small.mm)
+    target_link_libraries(test_qwen4_hc_small PRIVATE mometal_core)
+    mometal_target_defaults(test_qwen4_hc_small)
+    target_compile_options(test_qwen4_hc_small PRIVATE -Werror)
+    add_test(NAME test_qwen4_hc_small COMMAND test_qwen4_hc_small)
+
     add_executable(test_qwen4_loop tests/test_qwen4_loop.mm)
     target_link_libraries(test_qwen4_loop PRIVATE mometal_core)
     mometal_target_defaults(test_qwen4_loop)
