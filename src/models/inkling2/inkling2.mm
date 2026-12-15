@@ -384,9 +384,6 @@ Inkling2Model::Inkling2Model(
 )
     : ctx_(ctx), max_seq_len_(max_seq_len), exact_nvfp4_act_(exact_nvfp4_act),
       mtp_depth_(std::clamp(mtp_depth, 1, 3)) {
-    if (max_seq_len_ <= 0) {
-        throw std::runtime_error("max_seq_len must be > 0 (got " + std::to_string(max_seq_len_) + ")");
-    }
     auto t0 = std::chrono::steady_clock::now();
 
     std::string shader_dir = MOMETAL_SHADER_DIR;
@@ -503,6 +500,7 @@ Inkling2Model::Inkling2Model(
     log_alpha_           = static_cast<float>(tc["log_scaling_alpha"].as_double(0.1));
     log_floor_           = static_cast<float>(tc["log_scaling_n_floor"].as_double(8192.0));
     rms_eps_             = static_cast<float>(tc["rms_norm_eps"].as_double(1e-6));
+    model_max_length_    = static_cast<int>(std::max<int64_t>(8192, tc["model_max_length"].as_int(1048576)));
 
     const Json& lc = tc["loop_config"];
     core_start_ = static_cast<int>(lc["core_start"].as_int(6));
@@ -1047,13 +1045,6 @@ Inkling2Model::Inkling2Model(
     }
 
     // Adaptive prefill chunk size: amortizes the 22.8 GB of MoE/attn weights across 512 tokens on >= 24 GiB Macs
-    // (4x less weight DRAM traffic per 512-token prompt vs chunk_size=128).
-    {
-        const size_t ws_bytes = ctx_.recommended_max_working_set_size();
-        const int target_chunk = (ws_bytes >= (24ull << 30)) ? 512 : ((ws_bytes >= (16ull << 30)) ? 256 : 128);
-        chunk_size_ = std::max(1, std::min(max_seq_len_, target_chunk));
-    }
-
     // Visit schedule. With the default config: [0..5, (6..17) x 3, 18..23], 48 visits.
     for (int i = 0; i < core_start_; ++i) visit_order_.push_back(i);
     for (int p = 0; p < num_passes_; ++p) {
@@ -1061,19 +1052,65 @@ Inkling2Model::Inkling2Model(
     }
     for (int i = core_end_; i < num_layers_; ++i) visit_order_.push_back(i);
 
+    // Resolve optional MTP drafter path early so RAM-adaptive max_seq_len accounts for its weights and full-attention KV block.
+    std::string resolved_mtp = mtp_dir;
+    if (resolved_mtp == "off" || resolved_mtp == "none") {
+        resolved_mtp.clear();
+    } else if (resolved_mtp == "auto") {
+        std::string cand = model_dir + "/mtp.safetensors";
+        if (std::filesystem::exists(cand)) resolved_mtp = cand;
+        else resolved_mtp.clear();
+    }
+    if (!resolved_mtp.empty() && std::filesystem::is_directory(resolved_mtp)) {
+        resolved_mtp = resolved_mtp + "/mtp.safetensors";
+    }
+
+    const size_t kv_dim = static_cast<size_t>(num_kv_heads_) * head_dim_;
+    const size_t ws_bytes = ctx_.recommended_max_working_set_size();
+    const int target_chunk = (ws_bytes >= (24ull << 30)) ? 512 : ((ws_bytes >= (16ull << 30)) ? 256 : 128);
+    const int sliding_ring_cap = ((sliding_window_ + std::max(target_chunk, 16) + 16 + 31) / 32) * 32;
+
+    if (max_seq_len_ <= 0) {
+        size_t n_full_kv = 0;
+        size_t n_sliding_kv = 0;
+        for (int lidx : visit_order_) {
+            if (layers_[lidx].is_sliding) ++n_sliding_kv;
+            else ++n_full_kv;
+        }
+        size_t mtp_file_bytes = 0;
+        if (!resolved_mtp.empty() && std::filesystem::exists(resolved_mtp)) {
+            std::error_code ec;
+            mtp_file_bytes = static_cast<size_t>(std::filesystem::file_size(resolved_mtp, ec));
+            if (ec) mtp_file_bytes = 0;
+            n_full_kv += 1; // MTP layer 1 is full-attention
+            n_sliding_kv += 2;
+        }
+        const size_t sliding_kv_bytes = n_sliding_kv * static_cast<size_t>(sliding_ring_cap) * 2ull * kv_dim * sizeof(uint16_t);
+        const size_t fixed_bytes = store_.total_mapped_bytes() + mtp_file_bytes + sliding_kv_bytes + (512ull << 20);
+        const size_t bytes_per_tok = std::max<size_t>(1, n_full_kv) * 2ull * kv_dim * sizeof(uint16_t);
+        const size_t headroom = (ws_bytes > fixed_bytes) ? (ws_bytes - fixed_bytes) : 0;
+        const size_t kv_budget = static_cast<size_t>(static_cast<double>(headroom) * 0.70);
+        const int64_t raw_toks = static_cast<int64_t>(kv_budget / bytes_per_tok);
+        const int64_t rounded = (raw_toks / 4096) * 4096;
+        max_seq_len_ = static_cast<int>(std::clamp<int64_t>(rounded, 8192, model_max_length_));
+    } else {
+        max_seq_len_ = std::min(max_seq_len_, model_max_length_);
+    }
+    chunk_size_ = std::max(1, std::min(max_seq_len_, target_chunk));
+
     // Per-visit KV and short-conv caches.
+    // Full-attention KV caches start compact (<= 4096 tokens) and grow dynamically on demand up to max_seq_len_.
     // The sliding ring needs at least window + chunk_size - 1 slots, so that a prefill of chunk_size tokens does not
-    // overwrite KV slots that attention still reads. With 16 slots of MTP slack, rounded up to 32: 1184.
-    const int sliding_ring_cap = ((sliding_window_ + std::max(chunk_size_, 16) + 16 + 31) / 32) * 32;
+    // overwrite KV slots that attention still reads. With 16 slots of MTP slack, rounded up to 32.
     const int eff_sliding_cap  = std::max(1, std::min(max_seq_len_, sliding_ring_cap));
+    full_kv_cap_ = std::min(max_seq_len_, 4096);
     visit_states_.resize(visit_order_.size());
     size_t kv_bytes = 0;
-    size_t kv_dim = static_cast<size_t>(num_kv_heads_) * head_dim_;
     for (size_t v = 0; v < visit_order_.size(); ++v) {
         int lidx = visit_order_[v];
         VisitState& vs = visit_states_[v];
         vs.is_sliding = layers_[lidx].is_sliding;
-        vs.kv_cap = vs.is_sliding ? eff_sliding_cap : max_seq_len_;
+        vs.kv_cap = vs.is_sliding ? eff_sliding_cap : full_kv_cap_;
         size_t kv_sz = static_cast<size_t>(vs.kv_cap) * kv_dim * sizeof(uint16_t);
         vs.k_cache = ctx_.alloc_private(kv_sz);
         vs.v_cache = ctx_.alloc_private(kv_sz);
@@ -1084,20 +1121,7 @@ Inkling2Model::Inkling2Model(
         kv_bytes += 2 * kv_sz + 3ull * (2 * kv_dim + 2 * hidden_size_) * sizeof(float);
     }
 
-    // Optional MTP drafter. "auto" uses <model_dir>/mtp.safetensors when it exists.
-    std::string resolved_mtp = mtp_dir;
-    if (resolved_mtp == "off" || resolved_mtp == "none") {
-        resolved_mtp.clear();
-    } else if (resolved_mtp == "auto") {
-        std::string cand = model_dir + "/mtp.safetensors";
-        if (std::filesystem::exists(cand)) resolved_mtp = cand;
-        else resolved_mtp.clear();
-    }
-
     if (!resolved_mtp.empty()) {
-        if (std::filesystem::is_directory(resolved_mtp)) {
-            resolved_mtp = resolved_mtp + "/mtp.safetensors";
-        }
         // The drafter tensors are all BF16 and only inkling2.metal kernels read them, at any byte offset.
         mtp_store_.load_file(ctx_.device(), resolved_mtp, /*prefetch_now=*/true, {},
                              /*allow_unaligned_q4=*/false, /*allow_unaligned_bf16=*/true);
@@ -1230,7 +1254,7 @@ Inkling2Model::Inkling2Model(
 
             DraftBlockState& bs = mtp_states_[b];
             bs.is_sliding = bw.is_sliding;
-            bs.kv_cap = bs.is_sliding ? std::max(1, std::min(max_seq_len_, sliding_window_)) : max_seq_len_;
+            bs.kv_cap = bs.is_sliding ? std::max(1, std::min(max_seq_len_, sliding_window_)) : full_kv_cap_;
             size_t dkv_sz = static_cast<size_t>(bs.kv_cap) * kv_dim * sizeof(uint16_t);
             bs.k_cache = ctx_.alloc_private(dkv_sz);
             bs.v_cache = ctx_.alloc_private(dkv_sz);
@@ -3036,6 +3060,89 @@ void Inkling2Model::rollback_conv_tapes(int kept_minus_one) {
     }
 }
 
+void Inkling2Model::ensure_kv_capacity(int needed_tokens) {
+    if (needed_tokens > max_seq_len_) {
+        throw std::runtime_error("Sequence length exceeds max_seq_len (" + std::to_string(max_seq_len_) + ")");
+    }
+    if (needed_tokens <= full_kv_cap_) return;
+
+    int new_cap = std::max(full_kv_cap_, 1024);
+    while (new_cap < needed_tokens && new_cap < max_seq_len_) {
+        new_cap = (new_cap <= max_seq_len_ / 2) ? (new_cap * 2) : max_seq_len_;
+    }
+    if (new_cap < needed_tokens) new_cap = max_seq_len_;
+
+    const size_t kv_dim = static_cast<size_t>(num_kv_heads_) * head_dim_;
+    const size_t row_bytes = kv_dim * sizeof(uint16_t);
+    const size_t new_kv_sz = static_cast<size_t>(new_cap) * row_bytes;
+    const size_t keep_main = static_cast<size_t>(std::max(0, std::min(pos_, full_kv_cap_))) * row_bytes;
+    const size_t keep_mtp  = static_cast<size_t>(std::max(0, std::min(mtp_pos_, full_kv_cap_))) * row_bytes;
+
+    struct PendingSwap {
+        id new_k = nil;
+        id new_v = nil;
+    };
+    std::vector<PendingSwap> main_swaps(visit_states_.size());
+    std::vector<PendingSwap> mtp_swaps(mtp_states_.size());
+
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        for (size_t v = 0; v < visit_states_.size(); ++v) {
+            const VisitState& vs = visit_states_[v];
+            if (vs.is_sliding) continue;
+            id nk = ctx_.alloc_private(new_kv_sz);
+            id nv = ctx_.alloc_private(new_kv_sz);
+            if (keep_main > 0) {
+                [blit copyFromBuffer:(id<MTLBuffer>)vs.k_cache sourceOffset:0 toBuffer:(id<MTLBuffer>)nk destinationOffset:0 size:keep_main];
+                [blit copyFromBuffer:(id<MTLBuffer>)vs.v_cache sourceOffset:0 toBuffer:(id<MTLBuffer>)nv destinationOffset:0 size:keep_main];
+            }
+            main_swaps[v] = {nk, nv};
+        }
+        if (mtp_loaded_) {
+            for (size_t b = 0; b < mtp_states_.size(); ++b) {
+                const DraftBlockState& bs = mtp_states_[b];
+                if (bs.is_sliding) continue;
+                id nk = ctx_.alloc_private(new_kv_sz);
+                id nv = ctx_.alloc_private(new_kv_sz);
+                if (keep_mtp > 0) {
+                    [blit copyFromBuffer:(id<MTLBuffer>)bs.k_cache sourceOffset:0 toBuffer:(id<MTLBuffer>)nk destinationOffset:0 size:keep_mtp];
+                    [blit copyFromBuffer:(id<MTLBuffer>)bs.v_cache sourceOffset:0 toBuffer:(id<MTLBuffer>)nv destinationOffset:0 size:keep_mtp];
+                }
+                mtp_swaps[b] = {nk, nv};
+            }
+        }
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error || cb.status != MTLCommandBufferStatusCompleted) {
+            throw std::runtime_error("Inkling2Model: failed to grow KV cache to " + std::to_string(new_cap) + " tokens");
+        }
+    }
+
+    size_t delta_bytes = 0;
+    for (size_t v = 0; v < visit_states_.size(); ++v) {
+        VisitState& vs = visit_states_[v];
+        if (vs.is_sliding) continue;
+        delta_bytes += 2ull * static_cast<size_t>(new_cap - vs.kv_cap) * row_bytes;
+        vs.k_cache = main_swaps[v].new_k;
+        vs.v_cache = main_swaps[v].new_v;
+        vs.kv_cap = new_cap;
+    }
+    if (mtp_loaded_) {
+        for (size_t b = 0; b < mtp_states_.size(); ++b) {
+            DraftBlockState& bs = mtp_states_[b];
+            if (bs.is_sliding) continue;
+            delta_bytes += 2ull * static_cast<size_t>(new_cap - bs.kv_cap) * row_bytes;
+            bs.k_cache = mtp_swaps[b].new_k;
+            bs.v_cache = mtp_swaps[b].new_v;
+            bs.kv_cap = new_cap;
+        }
+    }
+    full_kv_cap_ = new_cap;
+    info_.kv_cache_bytes += delta_bytes;
+}
+
 const float* Inkling2Model::forward_impl(
     const int* tokens, int n_tokens, int* out_argmax, StepStats* stats, bool skip_logits
 ) {
@@ -3043,6 +3150,7 @@ const float* Inkling2Model::forward_impl(
     if (n_tokens > max_seq_len_ - pos_) {
         throw std::runtime_error("Sequence length exceeds max_seq_len (" + std::to_string(max_seq_len_) + ")");
     }
+    ensure_kv_capacity(pos_ + n_tokens);
 
     auto t0 = std::chrono::steady_clock::now();
     bool completed = false;
@@ -3140,6 +3248,7 @@ void Inkling2Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_t
     auto t0 = std::chrono::steady_clock::now();
     int M = K + 1;
     int pre_pos = pos_;
+    ensure_kv_capacity(pos_ + M);
 
     uint32_t* ring = reinterpret_cast<uint32_t*>([(id<MTLBuffer>)buf_mtp_tok_ring_ contents]);
     int safe_anchor = (anchor_token >= 0 && anchor_token < vocab_size_) ? anchor_token : 0;
@@ -3373,6 +3482,7 @@ bool Inkling2Model::load_state_from_file(const std::string& path, std::vector<in
     if (has_mtp_payload != mtp_loaded_) return false;
     if (has_mtp_payload && saved_mtp_pos_u != hdr.pos) return false;
     const int saved_mtp_pos = static_cast<int>(saved_mtp_pos_u);
+    ensure_kv_capacity(static_cast<int>(hdr.pos));
 
     const size_t kv_dim = static_cast<size_t>(num_kv_heads_) * head_dim_;
     const size_t conv_kv_bytes = 3ull * kv_dim * sizeof(float);
@@ -3663,6 +3773,7 @@ int Inkling2Model::restore_best_ram_snapshot(const std::vector<int>& target_toke
     if (best_slot < 0) return 0;
 
     RamSnapshot& s = ram_snapshots_[static_cast<size_t>(best_slot)];
+    ensure_kv_capacity(s.position);
     bool ok = false;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();

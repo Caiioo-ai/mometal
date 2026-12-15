@@ -15,7 +15,9 @@ namespace mi {
 
 class Inkling2Model : public Model {
 public:
-    Inkling2Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = 8192,
+    /** <= 0 auto-sizes max_seq_len to the machine's GPU working-set RAM (up to model_max_length), with growable KV cache. */
+    static constexpr int kDefaultMaxContext = 0;
+    Inkling2Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = kDefaultMaxContext,
                   bool exact_nvfp4_act = true, const std::string& mtp_dir = "", int mtp_depth = 3);
     ~Inkling2Model() override;
 
@@ -204,6 +206,8 @@ private:
     float log_floor_ = 8192.0f;
     float rms_eps_ = 1e-6f;
     int max_seq_len_ = 8192;
+    int model_max_length_ = 1048576;
+    int full_kv_cap_ = 0;
     int chunk_size_ = 128;
     int pos_ = 0;
     bool exact_nvfp4_act_ = true;
@@ -337,6 +341,7 @@ private:
     std::atomic<uint8_t> pending_pressure_shed_{0};
     std::vector<int> token_history_;
 
+    void ensure_kv_capacity(int needed_tokens);
     void service_snapshot_pressure_and_volatility();
     size_t compute_state_bytes(int pos, int mtp_pos) const;
     void encode_state_copy_out(id blit, id dst_buf, int pos, int mtp_pos) const;

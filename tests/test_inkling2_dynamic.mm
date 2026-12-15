@@ -1163,6 +1163,32 @@ bool test_e2e_synthetic_dual_layout_and_snapshots(mi::MetalContext& ctx, bool ha
     std::printf("  hot RAM snapshot + rewind_to exact guard: M=1 err=%.2e, M=5 err=%.2e\n",
                 replay_err, batch_err);
     pass_check("inkling2_hot_ram_snapshots_and_rewind_guard");
+
+    // Verify RAM-adaptive max_seq_len (max_seq_len=0) and dynamic KV cache growth across the 4096-token boundary.
+    {
+        mi::Inkling2Model m_auto(ctx, dir_omlx.string(), mi::Inkling2Model::kDefaultMaxContext, /*exact_nvfp4_act=*/false, "off");
+        CHECK(m_auto.info().max_seq_len > 8192,
+              "RAM-adaptive max_seq_len should exceed 8192 on Apple silicon (got %d)", m_auto.info().max_seq_len);
+        const size_t init_kv_bytes = m_auto.info().kv_cache_bytes;
+        std::vector<int> long_prompt(4200);
+        for (size_t i = 0; i < long_prompt.size(); ++i) {
+            long_prompt[i] = static_cast<int>((i * 17u + 3u) % V_unpad);
+        }
+        const float* lp_pre = m_auto.forward(long_prompt.data(), 4000);
+        CHECK(lp_pre != nullptr && m_auto.position() == 4000, "prefill to 4000 failed");
+        CHECK(m_auto.info().kv_cache_bytes == init_kv_bytes,
+              "KV cache should not grow before 4096 (init=%zu now=%zu)", init_kv_bytes, m_auto.info().kv_cache_bytes);
+        const float* lp_post = m_auto.forward(long_prompt.data() + 4000, 200);
+        CHECK(lp_post != nullptr && m_auto.position() == 4200, "prefill across 4096 grow boundary failed");
+        CHECK(m_auto.info().kv_cache_bytes > init_kv_bytes,
+              "KV cache should grow dynamically past 4096 (init=%zu now=%zu)", init_kv_bytes, m_auto.info().kv_cache_bytes);
+        for (uint32_t i = 0u; i < V_unpad; ++i) {
+            CHECK(std::isfinite(lp_post[i]), "non-finite logit after KV growth at %u", i);
+        }
+        std::printf("  RAM-adaptive growable KV: auto max_seq_len=%d, kv_bytes %zu -> %zu after 4200 tok\n",
+                    m_auto.info().max_seq_len, init_kv_bytes, m_auto.info().kv_cache_bytes);
+        pass_check("inkling2_ram_adaptive_growable_kv");
+    }
     return true;
 }
 

@@ -186,7 +186,8 @@ std::unique_ptr<Model> RuntimeContext::load_model(const ModelLoadConfig& cfg) {
             std::fprintf(stderr, "\n");
         }
         const int i_depth = (cfg.mtp_depth > 0) ? cfg.mtp_depth : 3;
-        return std::make_unique<Inkling2Model>(ctx, dir, cfg.max_seq_len, cfg.exact_nvfp4_act, cfg.mtp_path, i_depth);
+        const int i_max_seq = cfg.max_seq_explicit ? cfg.max_seq_len : Inkling2Model::kDefaultMaxContext;
+        return std::make_unique<Inkling2Model>(ctx, dir, i_max_seq, cfg.exact_nvfp4_act, cfg.mtp_path, i_depth);
     }
 
     if (mtype == "lfm3" || mtype == "lfm3_text") {
