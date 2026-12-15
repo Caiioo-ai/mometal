@@ -42,7 +42,9 @@ std::string strip_prefix(const std::string& s, const char* pfx) {
     return {};
 }
 
-bool parse_spec_obj(const Json& obj, const QuantSpec& fallback, QuantSpec& out, std::string* mode_out = nullptr) {
+bool parse_spec_obj(const Json& obj, const QuantSpec& fallback, QuantSpec& out,
+                    std::string* mode_out = nullptr, bool* is_nvfp4_out = nullptr) {
+    if (is_nvfp4_out) *is_nvfp4_out = false;
     if (!obj.is_object()) return false;
     QuantSpec sp = fallback;
     if (obj.contains("bits") && obj["bits"].is_int()) {
@@ -58,8 +60,23 @@ bool parse_spec_obj(const Json& obj, const QuantSpec& fallback, QuantSpec& out, 
     if (obj.contains("mode") && obj["mode"].is_string()) {
         const std::string& m = obj["mode"].as_string();
         if (mode_out) *mode_out = m;
+        if (m == "nvfp4") {
+            if (sp.bits != 4u || sp.group_size != 16u) {
+                throw std::runtime_error("Unsupported NVFP4 quantization spec (expected bits=4, group_size=16, got bits=" +
+                                         std::to_string(sp.bits) + ", group_size=" + std::to_string(sp.group_size) + ")");
+            }
+            if (is_nvfp4_out) *is_nvfp4_out = true;
+            sp.unquant_kind = 0u;
+            out = sp;
+            return true;
+        }
+        if (m == "omlx_oqh" || m.rfind("oqh", 0) == 0 || m == "trellis" || m == "flint") {
+            throw std::runtime_error(
+                "Unsupported oMLX Flint/trellis quantization mode '" + m +
+                "'; use an affine/NVFP4 oQe checkpoint (e.g., Inkling-2-Mini-oQ3e-mtp, oQ4e-mtp, or oQ6e-mtp) instead");
+        }
         if (m != "affine") {
-            throw std::runtime_error("Unsupported MLX quantization mode '" + m + "' (only 'affine' is supported)");
+            throw std::runtime_error("Unsupported MLX quantization mode '" + m + "' (only 'affine' and 'nvfp4' are supported)");
         }
     }
     sp.unquant_kind = 0u;
@@ -96,11 +113,12 @@ QuantConfigMap QuantConfigMap::from_json(const Json& root_cfg) {
 
     map.loaded_ = true;
     QuantSpec def = QuantSpec::q4_g64();
-    parse_spec_obj(*qcfg, def, def, &map.mode_);
-    if (!def.valid()) {
+    bool def_is_nvfp4 = false;
+    parse_spec_obj(*qcfg, def, def, &map.mode_, &def_is_nvfp4);
+    if (!def_is_nvfp4 && !def.valid()) {
         throw std::runtime_error("Unsupported default quantization spec: " + def.describe());
     }
-    map.default_spec_ = def;
+    map.default_spec_ = def_is_nvfp4 ? QuantSpec::q4_g64() : def;
 
     for (const auto& [k, v] : qcfg->as_object()) {
         if (k == "bits" || k == "group_size" || k == "mode" || k == "quant_method") continue;
@@ -109,9 +127,14 @@ QuantConfigMap QuantConfigMap::from_json(const Json& root_cfg) {
             continue;
         }
         if (v.is_object()) {
-            QuantSpec sp = def;
-            if (parse_spec_obj(v, def, sp)) {
-                map.overrides_.emplace(k, sp);
+            QuantSpec sp = map.default_spec_;
+            bool ov_is_nvfp4 = false;
+            if (parse_spec_obj(v, map.default_spec_, sp, nullptr, &ov_is_nvfp4)) {
+                if (ov_is_nvfp4) {
+                    map.nvfp4_keys_.insert(k);
+                } else {
+                    map.overrides_.emplace(k, sp);
+                }
             }
         }
     }
@@ -154,6 +177,23 @@ bool QuantConfigMap::is_explicitly_unquantized(const std::string& prefix) const 
     if (auto s = strip_prefix(prefix, "language_model."); !s.empty()) {
         if (unquantized_keys_.count(s) > 0) return true;
     } else if (unquantized_keys_.count("language_model." + prefix) > 0) {
+        return true;
+    }
+    return false;
+}
+
+bool QuantConfigMap::is_nvfp4(const std::string& prefix) const {
+    if (nvfp4_keys_.count(prefix) > 0) return true;
+    if (auto s = strip_prefix(prefix, "language_model."); !s.empty()) {
+        if (nvfp4_keys_.count(s) > 0) return true;
+    } else if (nvfp4_keys_.count("language_model." + prefix) > 0) {
+        return true;
+    }
+    if (auto s = strip_prefix(prefix, "model."); !s.empty()) {
+        if (nvfp4_keys_.count(s) > 0) return true;
+        if (nvfp4_keys_.count("language_model.model." + s) > 0) return true;
+    }
+    if (mode_ == "nvfp4" && !find_override(prefix) && !is_explicitly_unquantized(prefix)) {
         return true;
     }
     return false;
