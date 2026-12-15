@@ -377,6 +377,7 @@ struct PrewarmOutcome {
     int err_status = 500;
     const char* err_status_text = "Internal Server Error";
     const char* err_anth_type = "api_error";
+    const char* err_oai_code = nullptr;
     std::string err_msg;
     const char* status = "preempted";
     int prefilled = 0;
@@ -391,17 +392,19 @@ struct PrewarmOutcome {
         o.position = position;
         return o;
     }
-    static PrewarmOutcome error(int status, const char* status_text, const char* anth_type, std::string msg) {
+    static PrewarmOutcome error(int status, const char* status_text, const char* anth_type, std::string msg,
+                                const char* oai_code = nullptr) {
         PrewarmOutcome o;
         o.is_error = true;
         o.err_status = status;
         o.err_status_text = status_text;
         o.err_anth_type = anth_type;
+        o.err_oai_code = oai_code;
         o.err_msg = std::move(msg);
         return o;
     }
-    static PrewarmOutcome bad_request(std::string msg) {
-        return error(400, "Bad Request", "invalid_request_error", std::move(msg));
+    static PrewarmOutcome bad_request(std::string msg, const char* oai_code = nullptr) {
+        return error(400, "Bad Request", "invalid_request_error", std::move(msg), oai_code);
     }
 };
 
@@ -540,9 +543,10 @@ void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bo
             return;
         }
         if (pre_prompt_ids.size() > static_cast<size_t>(st.model.info().max_seq_len)) {
-            send_err(400, "Bad Request", "invalid_request_error",
-                     "Prompt length (" + std::to_string(pre_prompt_ids.size()) +
-                     ") exceeds max_seq_len (" + std::to_string(st.model.info().max_seq_len) + ")");
+            send_error_response(fd, is_anthropic, 400, "Bad Request", "invalid_request_error",
+                                "Prompt length (" + std::to_string(pre_prompt_ids.size()) +
+                                ") exceeds max_seq_len (" + std::to_string(st.model.info().max_seq_len) + ")",
+                                cors, resp_keep_alive, "context_length_exceeded");
             return;
         }
         if (should_cancel()) {
@@ -575,7 +579,8 @@ void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bo
             if (prompt_ids.size() > static_cast<size_t>(st.model.info().max_seq_len)) {
                 return PrewarmOutcome::bad_request(
                     "Prompt length (" + std::to_string(prompt_ids.size()) +
-                    ") exceeds max_seq_len (" + std::to_string(st.model.info().max_seq_len) + ")");
+                    ") exceeds max_seq_len (" + std::to_string(st.model.info().max_seq_len) + ")",
+                    "context_length_exceeded");
             }
         }
 
@@ -749,7 +754,10 @@ void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bo
     } // infer_lk is released here, before JSON serialization and the blocking send()
 
     if (outcome.is_error) {
-        send_err(outcome.err_status, outcome.err_status_text, outcome.err_anth_type, outcome.err_msg);
+        send_error_response(fd, is_anthropic, outcome.err_status, outcome.err_status_text,
+                            outcome.err_anth_type, outcome.err_msg, cors,
+                            resp_keep_alive && outcome.err_status >= 400 && outcome.err_status < 500,
+                            outcome.err_oai_code);
     } else {
         send_prewarm_ok(outcome.status, outcome.prefilled, outcome.cached, outcome.position);
     }
@@ -766,6 +774,7 @@ bool handle_health(ServerState& st, int fd, const std::string& method, const std
     obj["status"] = "ok";
     obj["arch"] = st.model.info().arch;
     obj["model"] = st.model_id;
+    obj["max_seq_len"] = static_cast<int64_t>(st.model.info().max_seq_len);
     obj["position"] = st.cached_position.load(std::memory_order_relaxed);
     return send_json_response(fd, 200, "OK", Json(std::move(obj)).dump(), cors,
                               /*head_only=*/(method == "HEAD"), /*timeout_ms=*/30000, keep_alive);
@@ -782,6 +791,8 @@ bool handle_models(ServerState& st, int fd, const std::string& method, const std
     m["id"] = st.model_id;
     m["object"] = "model";
     m["owned_by"] = "mometal";
+    m["context_length"] = static_cast<int64_t>(st.model.info().max_seq_len);
+    m["max_model_len"] = static_cast<int64_t>(st.model.info().max_seq_len);
     Json::Array data;
     data.push_back(Json(std::move(m)));
     Json::Object resp;
@@ -873,9 +884,10 @@ struct GenerationRequest {
     bool run_locked();
     bool send_response();
 
-    void send_api_error(int status, const char* status_text, const char* anth_type, const std::string& msg) {
+    void send_api_error(int status, const char* status_text, const char* anth_type, const std::string& msg,
+                        const char* oai_code = nullptr) {
         const bool ka = resp_keep_alive && status >= 400 && status < 500;
-        send_error_response(fd, is_anthropic, status, status_text, anth_type, msg, cors, ka);
+        send_error_response(fd, is_anthropic, status, status_text, anth_type, msg, cors, ka, oai_code);
     }
 
     // Request options and prompt, set by parse().
@@ -916,6 +928,7 @@ struct GenerationRequest {
     int deferred_err_status = 500;
     const char* deferred_err_status_text = "Internal Server Error";
     const char* deferred_err_anth_type = "api_error";
+    const char* deferred_err_oai_code = nullptr;
     std::string deferred_err_msg;
     bool headers_sent = false;
     bool conn_ok = true;
@@ -1124,7 +1137,8 @@ bool GenerationRequest::parse(std::string& body) {
         if (pre_prompt_ids.size() > static_cast<size_t>(st.model.info().max_seq_len)) {
             send_api_error(400, "Bad Request", "invalid_request_error",
                            "Prompt length (" + std::to_string(pre_prompt_ids.size()) +
-                           ") exceeds max_seq_len (" + std::to_string(st.model.info().max_seq_len) + ")");
+                           ") exceeds max_seq_len (" + std::to_string(st.model.info().max_seq_len) + ")",
+                           "context_length_exceeded");
             return false;
         }
     }
@@ -1221,6 +1235,7 @@ bool GenerationRequest::run_locked() {
                     deferred_err_status = 400;
                     deferred_err_status_text = "Bad Request";
                     deferred_err_anth_type = "invalid_request_error";
+                    deferred_err_oai_code = "context_length_exceeded";
                     deferred_err_msg = "Prompt length (" + std::to_string(prompt_ids.size()) +
                                        ") exceeds max_seq_len (" + std::to_string(st.model.info().max_seq_len) + ")";
                 }
@@ -2334,7 +2349,8 @@ bool GenerationRequest::send_response() {
                 send_str(fd, "data: [DONE]\n\n");
             }
         } else {
-            send_api_error(deferred_err_status, deferred_err_status_text, deferred_err_anth_type, deferred_err_msg);
+            send_api_error(deferred_err_status, deferred_err_status_text, deferred_err_anth_type,
+                           deferred_err_msg, deferred_err_oai_code);
         }
         return false;
     }

@@ -238,11 +238,13 @@ inline void drain_and_halfclose_on_error(int fd) {
     }
 }
 
-inline std::string make_openai_error_json(const std::string& msg, const char* type = "invalid_request_error") {
+inline std::string make_openai_error_json(const std::string& msg, const char* type = "invalid_request_error",
+                                          const char* code = nullptr) {
     Json::Object inner;
     inner["message"] = msg;
     inner["type"] = type;
-    inner["code"] = nullptr;
+    if (code != nullptr && code[0] != '\0') inner["code"] = code;
+    else inner["code"] = nullptr;
     Json::Object wrap;
     wrap["error"] = std::move(inner);
     return Json(std::move(wrap)).dump();
@@ -290,13 +292,14 @@ inline bool send_json_response(int fd, int status, const std::string& status_tex
 
 // Sends an error in the format of the API the request came in on.
 inline void send_error_response(int fd, bool is_anthropic, int status, const char* status_text, const char* anth_type,
-                         const std::string& msg, const std::string& cors, bool keep_alive = false) {
+                         const std::string& msg, const std::string& cors, bool keep_alive = false,
+                         const char* oai_code = nullptr) {
     if (is_anthropic) {
         send_json_response(fd, status, status_text, make_anthropic_error_json(msg, anth_type), cors,
                            /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
     } else {
         const char* oai_type = (status >= 500) ? "server_error" : "invalid_request_error";
-        send_json_response(fd, status, status_text, make_openai_error_json(msg, oai_type), cors,
+        send_json_response(fd, status, status_text, make_openai_error_json(msg, oai_type, oai_code), cors,
                            /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
     }
 }
