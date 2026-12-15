@@ -768,6 +768,23 @@ void test_wave5a_state_radix_and_io() {
         check(mi::state_bank::hot_nonvolatile_snapshot_budget(36ull << 30, mi::MemoryPressureLevel::CRITICAL, 6u) == 0u,
               "state_bank_hot_budget_critical_demotes_all");
 
+        // Monolithic RAM snapshot pool budget (used by Inkling2Model so >512 MiB checkpoints fit in RAM on >=32 GiB Macs).
+        constexpr size_t kInkWeights = 12320ull << 20;
+        constexpr size_t kInkKv30k   = 1400ull << 20;
+        ::setenv("MOMETAL_SIMULATE_RAM_GB", "16", 1);
+        check(mi::state_bank::monolithic_ram_snapshot_budget_bytes(10ull << 30, kInkWeights, kInkKv30k, mi::MemoryPressureLevel::NORMAL) == 0u,
+              "monolithic_ram_budget_16gb_zero");
+        ::setenv("MOMETAL_SIMULATE_RAM_GB", "36", 1);
+        const size_t b36 = mi::state_bank::monolithic_ram_snapshot_budget_bytes(27ull << 30, kInkWeights, kInkKv30k, mi::MemoryPressureLevel::NORMAL);
+        check(b36 >= (2ull << 30) && b36 <= (6ull << 30), "monolithic_ram_budget_36gb_multi_gb");
+        ::setenv("MOMETAL_SIMULATE_RAM_GB", "48", 1);
+        const size_t b48 = mi::state_bank::monolithic_ram_snapshot_budget_bytes(37ull << 30, kInkWeights, kInkKv30k, mi::MemoryPressureLevel::NORMAL);
+        check(b48 >= (5ull << 30) && b48 <= (6ull << 30), "monolithic_ram_budget_48gb_capped_6gb");
+        check(mi::state_bank::monolithic_ram_snapshot_budget_bytes(37ull << 30, kInkWeights, kInkKv30k, mi::MemoryPressureLevel::WARN) == (512ull << 20),
+              "monolithic_ram_budget_warn_clamps_dirty_cap");
+        check(mi::state_bank::monolithic_ram_snapshot_budget_bytes(37ull << 30, kInkWeights, kInkKv30k, mi::MemoryPressureLevel::CRITICAL) == 0u,
+              "monolithic_ram_budget_critical_zero");
+
         if (prev_ram) ::setenv("MOMETAL_SIMULATE_RAM_GB", saved_ram.c_str(), 1);
         else ::unsetenv("MOMETAL_SIMULATE_RAM_GB");
 

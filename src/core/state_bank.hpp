@@ -52,6 +52,45 @@ inline size_t max_snapshot_slots(uint64_t recommended_max_ws, size_t slot_bytes,
     return std::clamp<size_t>(budgets.snapshot_dirty_cap_bytes / slot_bytes, 1u, hard_cap);
 }
 
+// Computes the total GPU RAM byte budget for models whose RAM snapshots store KV state monolithically
+// (e.g. Inkling2Model) rather than zero-copy sharing pages via RadixKvPool.
+// - On <=16 GiB Macs (`snapshot_dirty_cap_bytes == 0`) or CRITICAL pressure: returns 0.
+// - Under WARN pressure: clamps to the conservative `snapshot_dirty_cap_bytes`.
+// - Under NORMAL pressure: grants up to 30% of remaining GPU working-set headroom beyond mapped
+//   weights, live KV, and a 2 GiB safety reserve, clamped to [snapshot_dirty_cap_bytes, 6 GiB] and
+//   never exceeding 50% of live available host RAM.
+inline size_t monolithic_ram_snapshot_budget_bytes(uint64_t recommended_max_ws,
+                                                   size_t mapped_weight_bytes,
+                                                   size_t live_kv_bytes,
+                                                   MemoryPressureLevel pressure) noexcept {
+    if (pressure >= MemoryPressureLevel::CRITICAL) return 0u;
+    const auto budgets = MemoryGovernor::compute_budgets(recommended_max_ws);
+    if (budgets.snapshot_dirty_cap_bytes == 0u) return 0u;
+    if (pressure == MemoryPressureLevel::WARN) return budgets.snapshot_dirty_cap_bytes;
+
+    const uint64_t ws = (recommended_max_ws > 0u)
+        ? recommended_max_ws
+        : (budgets.effective_ram_bytes * 2u / 3u);
+    constexpr uint64_t kSafetyReserve = 2ull << 30u;
+    const uint64_t used = static_cast<uint64_t>(mapped_weight_bytes) +
+                          static_cast<uint64_t>(live_kv_bytes) + kSafetyReserve;
+    const uint64_t headroom = (ws > used) ? (ws - used) : 0ull;
+    const uint64_t headroom_share = (headroom * 30ull) / 100ull;
+
+    constexpr uint64_t kHardCap = 6ull << 30u;
+    uint64_t cap = std::max<uint64_t>(budgets.snapshot_dirty_cap_bytes, headroom_share);
+    cap = std::min<uint64_t>(cap, kHardCap);
+
+    // Bound by live host RAM availability on real hardware (skip under MOMETAL_SIMULATE_RAM_GB tests).
+    if (std::getenv("MOMETAL_SIMULATE_RAM_GB") == nullptr) {
+        const auto snap = vm::capture_snapshot();
+        if (snap.available_ram_bytes > 0u) {
+            cap = std::min<uint64_t>(cap, snap.available_ram_bytes / 2u);
+        }
+    }
+    return static_cast<size_t>(cap);
+}
+
 // Number of completed RAM snapshots kept NonVolatile when the host is under NORMAL memory pressure.
 // Under WARN or CRITICAL pressure (or on <=16 GiB tiers with no dirty snapshot budget), returns 0 so
 // every idle snapshot buffer is marked MTLPurgeableStateVolatile immediately for macOS reclamation.

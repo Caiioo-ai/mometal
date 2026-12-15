@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -39,6 +40,8 @@ public:
 
     bool save_state_to_file(const std::string& path, const std::vector<int>& tokens) override;
     bool load_state_from_file(const std::string& path, std::vector<int>& out_tokens) override;
+    bool has_pending_save() const override;
+    void wait_pending_save() override;
     bool save_ram_snapshot(const std::vector<int>& tokens,
                            const std::vector<uint64_t>& image_hashes = {},
                            int pin_priority = 0) override;
@@ -340,8 +343,12 @@ private:
     uint64_t mem_shedder_id_ = 0;
     std::atomic<uint8_t> pending_pressure_shed_{0};
     std::vector<int> token_history_;
+    std::thread save_thread_;
+    std::atomic<bool> save_in_flight_{false};
+    std::atomic<uint64_t> save_tmp_seq_{0};
 
     void ensure_kv_capacity(int needed_tokens);
+    size_t ram_snapshot_budget_bytes() const noexcept;
     void service_snapshot_pressure_and_volatility();
     size_t compute_state_bytes(int pos, int mtp_pos) const;
     void encode_state_copy_out(id blit, id dst_buf, int pos, int mtp_pos) const;

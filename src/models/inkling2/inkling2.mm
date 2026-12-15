@@ -1471,6 +1471,7 @@ Inkling2Model::Inkling2Model(
 }
 
 Inkling2Model::~Inkling2Model() {
+    wait_pending_save();
     if (mem_shedder_id_ != 0) {
         MemoryGovernor::instance().unregister_shedder(mem_shedder_id_);
         mem_shedder_id_ = 0;
@@ -3351,8 +3352,32 @@ void Inkling2Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_t
     }
 }
 
+bool Inkling2Model::has_pending_save() const {
+    return save_in_flight_.load(std::memory_order_acquire);
+}
+
+void Inkling2Model::wait_pending_save() {
+    if (save_thread_.joinable()) {
+        save_thread_.join();
+    }
+    save_in_flight_.store(false, std::memory_order_release);
+}
+
+size_t Inkling2Model::ram_snapshot_budget_bytes() const noexcept {
+    const MemoryPressureLevel cur_lvl = MemoryGovernor::instance().pressure();
+    const uint8_t pend = pending_pressure_shed_.load(std::memory_order_acquire);
+    const MemoryPressureLevel eff_pressure =
+        static_cast<MemoryPressureLevel>(std::max<uint8_t>(static_cast<uint8_t>(cur_lvl), pend));
+    return state_bank::monolithic_ram_snapshot_budget_bytes(
+        ctx_.recommended_max_working_set_size(),
+        info_.mapped_weight_bytes,
+        info_.kv_cache_bytes,
+        eff_pressure);
+}
+
 bool Inkling2Model::save_state_to_file(const std::string& path, const std::vector<int>& tokens) {
     if (pos_ <= 0 || static_cast<int>(tokens.size()) != pos_) return false;
+    wait_pending_save();
 
     const size_t kv_dim = static_cast<size_t>(num_kv_heads_) * head_dim_;
     const size_t conv_kv_bytes = 3ull * kv_dim * sizeof(float);
@@ -3384,91 +3409,110 @@ bool Inkling2Model::save_state_to_file(const std::string& path, const std::vecto
     v3_ext.flags = MICACHE_V3_FLAG_HAS_CHECKSUM;
 
     const auto mem_budgets = MemoryGovernor::compute_budgets(ctx_.recommended_max_working_set_size());
-    const size_t staging_cap = std::max<size_t>(mem_budgets.micache_staging_bytes, 4ull << 20u);
+    const size_t stream_staging_cap = std::max<size_t>(mem_budgets.micache_staging_bytes, 4ull << 20u);
+    const uint64_t tmp_seq = save_tmp_seq_.fetch_add(1u, std::memory_order_relaxed);
 
-    static std::atomic<uint64_t> ink_tmp_seq{0};
-    const uint64_t tmp_seq = ink_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
-
-    if (total_state > staging_cap) {
-        state_io::MicacheStreamWriter writer;
-        if (!writer.open(path, tmp_seq)) return false;
-        uint64_t v3_ext_off = 0, state_base_off = 0;
-        if (!writer.write_v3_prefix(hdr, tokens, meta, no_images, v3_ext, v3_ext_off, state_base_off)) return false;
-
-        bool ok = true;
-        const size_t stage_sz = std::min<size_t>(staging_cap, total_state);
-        @autoreleasepool {
-            id<MTLBuffer> stage = ctx_.alloc_shared_uninit(stage_sz);
-            const uint8_t* sp = static_cast<const uint8_t*>([stage contents]);
-            state_io::BlitStreamBatcher batcher(ctx_, stage, sp, stage_sz, writer);
-
-            size_t off = 0;
-            for (const auto& vs : visit_states_) {
-                if (!ok) break;
-                const size_t kv_rows = (vs.is_sliding && pos_ >= vs.kv_cap) ? static_cast<size_t>(vs.kv_cap) : static_cast<size_t>(pos_);
-                const size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
-                ok = batcher.enqueue(vs.k_cache,   kv_sz,         kv_sz,         state_base_off + off); off += kv_sz;
-                if (ok) ok = batcher.enqueue(vs.v_cache,   kv_sz,         kv_sz,         state_base_off + off); off += kv_sz;
-                if (ok) ok = batcher.enqueue(vs.conv_k,    conv_kv_bytes, conv_kv_bytes, state_base_off + off); off += conv_kv_bytes;
-                if (ok) ok = batcher.enqueue(vs.conv_v,    conv_kv_bytes, conv_kv_bytes, state_base_off + off); off += conv_kv_bytes;
-                if (ok) ok = batcher.enqueue(vs.conv_attn, conv_d_bytes,  conv_d_bytes,  state_base_off + off); off += conv_d_bytes;
-                if (ok) ok = batcher.enqueue(vs.conv_mlp,  conv_d_bytes,  conv_d_bytes,  state_base_off + off); off += conv_d_bytes;
-            }
-            if (ok && mtp_loaded_) {
-                for (const auto& bs : mtp_states_) {
-                    if (!ok) break;
-                    const size_t kv_rows = (bs.is_sliding && mtp_pos_ >= bs.kv_cap) ? static_cast<size_t>(bs.kv_cap) : static_cast<size_t>(mtp_pos_);
-                    const size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
-                    if (kv_sz > 0) {
-                        ok = batcher.enqueue(bs.k_cache, kv_sz, kv_sz, state_base_off + off); off += kv_sz;
-                        if (ok) ok = batcher.enqueue(bs.v_cache, kv_sz, kv_sz, state_base_off + off); off += kv_sz;
-                    }
-                }
-                if (ok) ok = batcher.enqueue(buf_mtp_markov_ctx_, mctx_sz, mctx_sz, state_base_off + off);
-            }
-            if (ok) ok = batcher.flush();
+    // Async single-buffer staging cap: on >=32 GiB Macs under NORMAL pressure, blit into a temporary shared
+    // buffer (~4-6 ms) and write/fsync/rename on a background thread (matching Qwen4Model) so prefill TTFT
+    // never blocks on 1+ GB SSD I/O. Falls back to bounded 64 MiB streaming on tight-RAM hosts, memory pressure,
+    // very large contexts, or when MOMETAL_MICACHE_STREAM_THRESHOLD_BYTES forces streaming.
+    size_t async_stage_cap = state_io::micache_staging_threshold_bytes(ctx_.recommended_max_working_set_size());
+    if (std::getenv("MOMETAL_MICACHE_STREAM_THRESHOLD_BYTES") == nullptr) {
+        const size_t ram_budget = ram_snapshot_budget_bytes();
+        if (ram_budget > 0u &&
+            mem_budgets.micache_staging_bytes >= (64ull << 20u) &&
+            MemoryGovernor::instance().pressure() == MemoryPressureLevel::NORMAL) {
+            async_stage_cap = std::max<size_t>(async_stage_cap, std::min<size_t>(ram_budget / 2u, 2ull << 30u));
         }
-        if (!ok) return false;
-        return writer.finalize_and_rename(hdr, tokens, meta, no_images, v3_ext, v3_ext_off, state_base_off, total_state);
     }
 
+    if (total_state <= async_stage_cap) {
+        @autoreleasepool {
+            id<MTLBuffer> stage = ctx_.alloc_shared_uninit(total_state);
+            if (stage != nil) {
+                id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                encode_state_copy_out(blit, stage, pos_, mtp_pos_);
+                [blit endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.error || cb.status != MTLCommandBufferStatusCompleted) return false;
+
+                std::shared_ptr<void> stage_owner((void*)CFBridgingRetain(stage), [](void* p) {
+                    if (p) CFRelease(p);
+                });
+                const void* stage_ptr = [stage contents];
+                std::vector<int> toks_copy = tokens;
+                std::string path_copy = path;
+                try {
+                    save_in_flight_.store(true, std::memory_order_release);
+                    save_thread_ = std::thread([this, stage_owner = std::move(stage_owner), stage_ptr, hdr, meta,
+                                                no_images, v3_ext, tmp_seq, toks_copy = std::move(toks_copy),
+                                                path_copy = std::move(path_copy), total_state]() mutable {
+                        struct SaveFlagGuard {
+                            std::atomic<bool>& flag;
+                            ~SaveFlagGuard() { flag.store(false, std::memory_order_release); }
+                        } flag_guard{save_in_flight_};
+                        (void)state_io::write_micache_v3_atomic(
+                            path_copy, tmp_seq, hdr, toks_copy, meta, no_images, v3_ext,
+                            stage_ptr, total_state, /*log_errors=*/false);
+                    });
+                    return true;
+                } catch (...) {
+                    save_in_flight_.store(false, std::memory_order_release);
+                    return state_io::write_micache_v3_atomic(
+                        path, tmp_seq, hdr, tokens, meta, no_images, v3_ext,
+                        stage_ptr, total_state, /*log_errors=*/true);
+                }
+            }
+        }
+    }
+
+    state_io::MicacheStreamWriter writer;
+    if (!writer.open(path, tmp_seq)) return false;
+    uint64_t v3_ext_off = 0, state_base_off = 0;
+    if (!writer.write_v3_prefix(hdr, tokens, meta, no_images, v3_ext, v3_ext_off, state_base_off)) return false;
+
+    bool ok = true;
+    const size_t stage_sz = std::min<size_t>(stream_staging_cap, total_state);
     @autoreleasepool {
-        id<MTLBuffer> stage = ctx_.alloc_shared_uninit(total_state);
-        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        id<MTLBuffer> stage = ctx_.alloc_shared_uninit(stage_sz);
+        if (stage == nil) return false;
+        const uint8_t* sp = static_cast<const uint8_t*>([stage contents]);
+        state_io::BlitStreamBatcher batcher(ctx_, stage, sp, stage_sz, writer);
+
         size_t off = 0;
         for (const auto& vs : visit_states_) {
+            if (!ok) break;
             const size_t kv_rows = (vs.is_sliding && pos_ >= vs.kv_cap) ? static_cast<size_t>(vs.kv_cap) : static_cast<size_t>(pos_);
             const size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
-            [blit copyFromBuffer:(id<MTLBuffer>)vs.k_cache   sourceOffset:0 toBuffer:stage destinationOffset:off size:kv_sz]; off += kv_sz;
-            [blit copyFromBuffer:(id<MTLBuffer>)vs.v_cache   sourceOffset:0 toBuffer:stage destinationOffset:off size:kv_sz]; off += kv_sz;
-            [blit copyFromBuffer:(id<MTLBuffer>)vs.conv_k    sourceOffset:0 toBuffer:stage destinationOffset:off size:conv_kv_bytes]; off += conv_kv_bytes;
-            [blit copyFromBuffer:(id<MTLBuffer>)vs.conv_v    sourceOffset:0 toBuffer:stage destinationOffset:off size:conv_kv_bytes]; off += conv_kv_bytes;
-            [blit copyFromBuffer:(id<MTLBuffer>)vs.conv_attn sourceOffset:0 toBuffer:stage destinationOffset:off size:conv_d_bytes];  off += conv_d_bytes;
-            [blit copyFromBuffer:(id<MTLBuffer>)vs.conv_mlp  sourceOffset:0 toBuffer:stage destinationOffset:off size:conv_d_bytes];  off += conv_d_bytes;
+            ok = batcher.enqueue(vs.k_cache,   kv_sz,         kv_sz,         state_base_off + off); off += kv_sz;
+            if (ok) ok = batcher.enqueue(vs.v_cache,   kv_sz,         kv_sz,         state_base_off + off); off += kv_sz;
+            if (ok) ok = batcher.enqueue(vs.conv_k,    conv_kv_bytes, conv_kv_bytes, state_base_off + off); off += conv_kv_bytes;
+            if (ok) ok = batcher.enqueue(vs.conv_v,    conv_kv_bytes, conv_kv_bytes, state_base_off + off); off += conv_kv_bytes;
+            if (ok) ok = batcher.enqueue(vs.conv_attn, conv_d_bytes,  conv_d_bytes,  state_base_off + off); off += conv_d_bytes;
+            if (ok) ok = batcher.enqueue(vs.conv_mlp,  conv_d_bytes,  conv_d_bytes,  state_base_off + off); off += conv_d_bytes;
         }
-        if (mtp_loaded_) {
+        if (ok && mtp_loaded_) {
             for (const auto& bs : mtp_states_) {
+                if (!ok) break;
                 const size_t kv_rows = (bs.is_sliding && mtp_pos_ >= bs.kv_cap) ? static_cast<size_t>(bs.kv_cap) : static_cast<size_t>(mtp_pos_);
                 const size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
                 if (kv_sz > 0) {
-                    [blit copyFromBuffer:(id<MTLBuffer>)bs.k_cache sourceOffset:0 toBuffer:stage destinationOffset:off size:kv_sz]; off += kv_sz;
-                    [blit copyFromBuffer:(id<MTLBuffer>)bs.v_cache sourceOffset:0 toBuffer:stage destinationOffset:off size:kv_sz]; off += kv_sz;
+                    ok = batcher.enqueue(bs.k_cache, kv_sz, kv_sz, state_base_off + off); off += kv_sz;
+                    if (ok) ok = batcher.enqueue(bs.v_cache, kv_sz, kv_sz, state_base_off + off); off += kv_sz;
                 }
             }
-            [blit copyFromBuffer:(id<MTLBuffer>)buf_mtp_markov_ctx_ sourceOffset:0 toBuffer:stage destinationOffset:off size:mctx_sz]; off += mctx_sz;
+            if (ok) ok = batcher.enqueue(buf_mtp_markov_ctx_, mctx_sz, mctx_sz, state_base_off + off);
         }
-        [blit endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.error || cb.status != MTLCommandBufferStatusCompleted) return false;
-
-        return state_io::write_micache_v3_atomic(
-            path, tmp_seq, hdr, tokens, meta, no_images, v3_ext, [stage contents], total_state, /*log_errors=*/true);
+        if (ok) ok = batcher.flush();
     }
+    if (!ok) return false;
+    return writer.finalize_and_rename(hdr, tokens, meta, no_images, v3_ext, v3_ext_off, state_base_off, total_state);
 }
 
 bool Inkling2Model::load_state_from_file(const std::string& path, std::vector<int>& out_tokens) {
+    wait_pending_save();
     state_io::MicacheMmapReader reader;
     state_io::ParsedMicacheFile pf{};
     if (!reader.open_and_parse(path, compute_model_hash(info_), static_cast<uint32_t>(max_seq_len_),
@@ -3678,17 +3722,15 @@ bool Inkling2Model::save_ram_snapshot(const std::vector<int>& tokens,
     service_snapshot_pressure_and_volatility();
 
     const size_t bytes = compute_state_bytes(pos_, mtp_pos_);
-    if (bytes == 0) return false;
-    const size_t max_slots = state_bank::max_snapshot_slots(
-        ctx_.recommended_max_working_set_size(), bytes, MAX_RAM_SNAPSHOTS);
-    if (max_slots == 0u) return false;
-    const auto budgets = MemoryGovernor::compute_budgets(ctx_.recommended_max_working_set_size());
-    if (budgets.snapshot_dirty_cap_bytes == 0u || bytes > budgets.snapshot_dirty_cap_bytes) return false;
+    if (bytes == 0u) return false;
+    const size_t ram_budget = ram_snapshot_budget_bytes();
+    if (ram_budget == 0u || bytes > ram_budget) return false;
 
     for (auto& s : ram_snapshots_) {
         if (s.valid && s.state_buf != nil && s.position == pos_ && s.tokens == tokens) {
             if (!state_bank::pin_buffer_nonvolatile(s.state_buf)) {
                 state_bank::discard_and_release_buffer(s.state_buf);
+                s.state_bytes = 0u;
                 s.valid = false;
                 continue;
             }
@@ -3699,8 +3741,36 @@ bool Inkling2Model::save_ram_snapshot(const std::vector<int>& tokens,
         }
     }
 
+    // Enforce total snapshot pool byte budget (`ram_budget`): evict lowest-priority / LRU slots
+    // first, never evicting a higher-priority pinned slot for a lower-priority snapshot.
+    auto total_valid_bytes = [&]() -> size_t {
+        size_t sum = 0u;
+        for (const auto& s : ram_snapshots_) {
+            if (s.valid && s.state_buf != nil) sum += s.state_bytes;
+        }
+        return sum;
+    };
+    while (total_valid_bytes() + bytes > ram_budget) {
+        size_t victim = ram_snapshots_.size();
+        for (size_t i = 0u; i < ram_snapshots_.size(); ++i) {
+            const auto& s = ram_snapshots_[i];
+            if (!s.valid || s.state_buf == nil) continue;
+            if (s.pin_priority > pin_priority) continue;
+            if (victim == ram_snapshots_.size() ||
+                s.pin_priority < ram_snapshots_[victim].pin_priority ||
+                (s.pin_priority == ram_snapshots_[victim].pin_priority &&
+                 s.last_used_seq < ram_snapshots_[victim].last_used_seq)) {
+                victim = i;
+            }
+        }
+        if (victim == ram_snapshots_.size()) return false;
+        state_bank::discard_and_release_buffer(ram_snapshots_[victim].state_buf);
+        ram_snapshots_[victim].state_bytes = 0u;
+        ram_snapshots_[victim].valid = false;
+    }
+
     const size_t slot = state_bank::select_capture_slot(
-        ram_snapshots_, max_slots, [](const RamSnapshot& s) { return s.valid && s.state_buf != nil; });
+        ram_snapshots_, MAX_RAM_SNAPSHOTS, [](const RamSnapshot& s) { return s.valid && s.state_buf != nil; });
     if (ram_snapshots_[slot].valid && ram_snapshots_[slot].pin_priority > pin_priority) {
         return false;
     }
@@ -3709,6 +3779,7 @@ bool Inkling2Model::save_ram_snapshot(const std::vector<int>& tokens,
         RamSnapshot& s = ram_snapshots_[slot];
         if (s.state_buf != nil) {
             state_bank::discard_and_release_buffer(s.state_buf);
+            s.state_bytes = 0u;
             s.valid = false;
         }
         id buf = ctx_.alloc_private(bytes);

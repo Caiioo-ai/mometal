@@ -1164,6 +1164,60 @@ bool test_e2e_synthetic_dual_layout_and_snapshots(mi::MetalContext& ctx, bool ha
                 replay_err, batch_err);
     pass_check("inkling2_hot_ram_snapshots_and_rewind_guard");
 
+    // Verify async background MICACHE3 save_state_to_file + wait_pending_save + load_state_from_file
+    // (plus bounded streaming fallback via MOMETAL_MICACHE_STREAM_THRESHOLD_BYTES) with bit-exact M=1 parity.
+    {
+        const std::string async_ckpt  = (root / "inkling_async.micache").string();
+        const std::string stream_ckpt = (root / "inkling_stream.micache").string();
+        std::vector<int> prefix15(hist.begin(), hist.begin() + 15);
+        std::vector<int> dummy_restored;
+        CHECK(m_omlx.restore_best_ram_snapshot(prefix20, dummy_restored) == 15,
+              "restore prefix15 before async disk save failed");
+
+        CHECK(m_omlx.save_state_to_file(async_ckpt, prefix15), "async save_state_to_file failed");
+        m_omlx.wait_pending_save();
+        CHECK(!m_omlx.has_pending_save(), "has_pending_save must clear after wait_pending_save");
+
+        m_omlx.reset();
+        std::vector<int> loaded_toks;
+        CHECK(m_omlx.load_state_from_file(async_ckpt, loaded_toks) && loaded_toks == prefix15 && m_omlx.position() == 15,
+              "load_state_from_file (async) failed");
+        const float* disk_lp = nullptr;
+        for (int s = 15; s < 20; ++s) {
+            disk_lp = m_omlx.forward(&hist[static_cast<size_t>(s)], 1);
+        }
+        double async_err = 0.0;
+        for (uint32_t i = 0u; i < V_unpad; ++i) {
+            async_err = std::max(async_err, std::abs(double(disk_lp[i]) - double(logits_at_20[i])));
+        }
+        CHECK(async_err < 1e-5, "async micache M=1 replay logit diff=%.3e", async_err);
+
+        // Streaming fallback path check
+        const char* prev_thr = std::getenv("MOMETAL_MICACHE_STREAM_THRESHOLD_BYTES");
+        std::string saved_thr = prev_thr ? std::string(prev_thr) : std::string();
+        ::setenv("MOMETAL_MICACHE_STREAM_THRESHOLD_BYTES", "65536", 1);
+        CHECK(m_omlx.restore_best_ram_snapshot(prefix20, dummy_restored) == 15,
+              "restore prefix15 before streaming disk save failed");
+        CHECK(m_omlx.save_state_to_file(stream_ckpt, prefix15), "streaming save_state_to_file failed");
+        if (prev_thr) ::setenv("MOMETAL_MICACHE_STREAM_THRESHOLD_BYTES", saved_thr.c_str(), 1);
+        else ::unsetenv("MOMETAL_MICACHE_STREAM_THRESHOLD_BYTES");
+
+        m_omlx.reset();
+        loaded_toks.clear();
+        CHECK(m_omlx.load_state_from_file(stream_ckpt, loaded_toks) && loaded_toks == prefix15 && m_omlx.position() == 15,
+              "load_state_from_file (stream) failed");
+        for (int s = 15; s < 20; ++s) {
+            disk_lp = m_omlx.forward(&hist[static_cast<size_t>(s)], 1);
+        }
+        double stream_err = 0.0;
+        for (uint32_t i = 0u; i < V_unpad; ++i) {
+            stream_err = std::max(stream_err, std::abs(double(disk_lp[i]) - double(logits_at_20[i])));
+        }
+        CHECK(stream_err < 1e-5, "streaming micache M=1 replay logit diff=%.3e", stream_err);
+        std::printf("  async + streaming micache save/load: async_err=%.2e, stream_err=%.2e\n", async_err, stream_err);
+        pass_check("inkling2_async_and_streaming_micache_roundtrip");
+    }
+
     // Verify RAM-adaptive max_seq_len (max_seq_len=0) and dynamic KV cache growth across the 4096-token boundary.
     {
         mi::Inkling2Model m_auto(ctx, dir_omlx.string(), mi::Inkling2Model::kDefaultMaxContext, /*exact_nvfp4_act=*/false, "off");
