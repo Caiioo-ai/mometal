@@ -20,6 +20,7 @@ All feature/fix work is organized into seven self-contained, upstream-cherry-pic
 | 5 | `ddfbeb7` | **Apple M5 Metal 4.0 NAX (`mpp::tensor_ops::matmul2d`)** dynamic-quant dense + routed/shared MoE prefill kernels across all 15 affine schemes + `BF16`/`F16` |
 | 6 | `82c7ee5` | **`Qwen4Model::rewind_to` exact-snapshot guard** preventing unsnapshotted rewinds from mutating model state to an earlier snapshot |
 | 7 | `cdc5644` | **CLI `--image` / `-i` flag** for `mometal run` + 34-assertion **Qwen4 Vision & 3D M-RoPE test suite** (`tests/test_qwen4_vision.mm`) |
+| 8 | `ef91427` | **Inkling-2 Dynamic Quant + Metal 3/4 Split-K FlashAttention & MoE Speedups + Hot RAM Snapshots + MTP EOS Fix** (`src/models/inkling2/`, `shaders/inkling2.metal`, `shaders/m4_matmul.metal`, `tests/test_inkling2_dynamic.mm`) |
 
 ---
 
@@ -122,6 +123,32 @@ Extends Metal 4.0 Neural Accelerator (`mpp::tensor_ops::matmul2d`, FP16 inputs, 
 
 ---
 
+### Commit 8 (`ef91427`) — Inkling-2-Mini Dynamic Quantization, Metal 3/4 Kernel Optimizations, Hot RAM Snapshots & MTP EOS Fix
+
+Ports the full Qwen4 fork recipe onto `Inkling2Model` (`thinkingmachines/Inkling-2-Mini`, 26.4B total / 3.4B–5.4B looped active, 48 layer visits/token) while keeping native Thinking Machines / MTPLX layouts intact:
+
+- **Per-Tensor Dynamic MLX Affine Quantization & Dual Layout Loader (`src/core/quant_spec.{hpp,cpp}`, `src/models/inkling2/inkling2.{hpp,mm}`)**:
+  - Supports all 15 MLX affine schemes (`bits ∈ {3,4,5,6,8} × group_size ∈ {32,64,128}`) + unquantized `BF16`/`F16`/`F32` + mixed `NVFP4`/`MXFP8` experts, with explicit rejection of Flint trellis (`omlx_oqh` / `*.tq_words`) checkpoints.
+  - Auto-detects both native `model.llm.*` checkpoints (`thinkingmachines/Inkling-2-Mini`) and oMLX dynamic checkpoints (`mlx-community/Inkling-2-Mini-oQ3e-mtp`, `oQ4e-mtp`, `robrrrrt/Inkling-2-Mini-oQ6e-mtp`): zero-copy row-sliced fused `in_proj`/`q_proj`/`k_proj`/`v_proj`, FP32 loop controller transposes (`loop_down`/`loop_gain_forget`/`loop_message.query`), zero-copy MLX NVFP4 with shared `2688.0f` denominator, root `mtp_config` fallback, and always-mmap zero-copy weight loading.
+  - Verified CPU dry-loads across all 3 Inkling-2 reference configs (`docs/reference-configs/mlx-inkling2-oQ{3,4,6}e-mtp/`, `test_dynamic_quant_cpu`: 16/16 pass).
+- **Dynamic Metal 3.0 & Apple M5 Metal 4.0 NAX Kernels + Inkling-2 Performance Suite (`shaders/inkling2.metal`, `shaders/m4_matmul.metal`, `src/models/inkling2/inkling2.{hpp,mm}`)**:
+  - Preserves existing Inkling-2 FC slots `0..2` (`test_kernels_parity` untouched) and adds guarded FCs `3..5` with zero changes to `mometal_fc.h` (`FC_MAX_ID == 53u` preserved; total embedded metallibs `6.48 MiB / 8.00 MiB`).
+  - Adds FP32-accurate `ink_dequant16_to_tg` + always-inlined zero-alloca bitwise FP16 dequantizers + zero-copy 4-byte-aligned shifted word loaders (`resolve_aligned4`, eliminating unaligned `load i8` overhead on safetensors shards).
+  - Replaces the naive 1-SG-per-head serial attention kernel with **Split-K GQA FlashDecoding** (`inkling_rel_sink_attn_splitk` + combine, 18.5× faster at 4k), **tiled MMA FlashAttention** (`inkling_rel_sink_flash_attn`, 5.1×–7.5× faster), and **MTP Split-K attention** (`inkling_mtp_attn_splitk`), plus adaptive `chunk_size_` (`512` on ≥24 GiB Macs), contiguous `M=1` fused `in_proj` GEMVs, single-pass `float4` `inkling_attn_res_unified`, parallel 1-SG-per-token `inkling_router_topk_select` (7× faster), 128 B cache-line coalesced `M=2..8` Split-K MMA (`inkling_qmm_dyn_m8_fast` + direct-register `lm_head` argmax), worklist-dispatched `M=4..15` MoE GEMV, software-pipelined FP16 dense/MoE prefill (`inkling_qmm_dyn_tiled64_f16x`, `inkling_moe_{w13,w2}_dyn_grp128_f16`), and upgraded Metal 4.0 NAX `qmm_dyn_tiled_f16x_m4` + `m4_ink_moe_{w13,w2}_dyn_wl` (`BM={16,32}, BN=64, BK=64`).
+- **Hot RAM Snapshots (`MAX_RAM_SNAPSHOTS = 6u`) & `rewind_to` Exact-Snapshot Guard (`src/models/inkling2/inkling2.mm`)**:
+  - Wired into `MemoryGovernor` pressure shedding (`service_snapshot_pressure_and_volatility()`), strict-`<` `restore_best_ram_snapshot`, and exact-snapshot pre-check in `rewind_to` (verified `0.00e+00` bit-exact `M=1` replay after snapshot restore in `test_inkling2_dynamic`).
+- **Upstream MTP EOS Crash Fix (`src/models/inkling2/inkling2.mm`)**:
+  - Fixed `forward_mtp_greedy` computing `kept = hit_eos ? accepted : (accepted + 1)` which produced `kept == 0` on immediate EOS, triggering an out-of-bounds `rollback_conv_tapes(-1)` and zero-width Metal dispatch crash under `MTL_DEBUG_LAYER=1`; corrected to `const int kept = accepted + 1` (matching `Qwen4Model`).
+- **Live Verification & Head-to-Head vs. Stock MLX on Apple M4 Max (`mlx-community/Inkling-2-Mini-oQ3e-mtp`, 12.32 GB mmap, `gen=256`, `temp=0`, `build/` & `build-public/`)**:
+  - Warm load: **`82.7 ms`** (`weights=12.32 GB mmap`, `cache+spec=0.49 GB`), **zero PrivateFrameworks** in `build-public/mometal`, zero Metal API validation errors under `MTL_DEBUG_LAYER=1`, exact byte-for-byte 64-token greedy parity across M3 / M4-NAX / `build-public` / `--mtp off` / `--mtp auto`.
+  - Beats stock MLX (`mlx 0.32.5` / `mlx-vlm 0.8.4` on the exact same `oQ3e` weights) at every context length:
+    - `p=128`:  PP **`559–612 tok/s`** vs MLX `280.4` (**2.18×**); TG **`66.6–67.1 tok/s`** (`--mtp off`, **1.73×**) / **`79.1 tok/s`** (`--mtp auto`, **2.04×**) vs MLX `38.84`.
+    - `p=512`:  PP **`978.6–1003.1 tok/s`** vs MLX `753.1` (**1.33×**); TG **`67.0–67.6 tok/s`** (`--mtp off`, **1.76×**) / **`78.1 tok/s`** (`--mtp auto`, **2.03×**) vs MLX `38.47`.
+    - `p=2048`: PP **`950.5–963.8 tok/s`** vs MLX `748.2` (**1.29×**); TG **`65.9 tok/s`** (`--mtp off`, **1.79×**) / **`75.9 tok/s`** (`--mtp auto`, **2.07×**) vs MLX `36.74`.
+    - `p=4096`: PP **`901.2–950.4 tok/s`** vs MLX `741.8` (**1.28×**); TG **`64.9 tok/s`** (`--mtp off`, **1.88× MLX**, **3.50× vs pre-opt MoMetal `18.55`**) / **`74.3 tok/s`** (`--mtp auto`, **2.15× MLX**) vs MLX `34.51`.
+
+---
+
 ## 3. Reproducible Build & Verification Commands
 
 ### Build (Default vs Public-Frameworks Only)
@@ -185,10 +212,11 @@ ctest --test-dir build-public --output-on-failure
 | `test_host_core` | **PASS** | **PASS** | Pure-C++20 host runtime, tokenizer, chat templates |
 | `test_host_speculation` | **PASS** | **PASS** | Speculative verification, sampling, suffix cache |
 | `test_v2_invariants` | **PASS** (`104/104`) | **PASS** (`104/104`) | 54-slot FC registry invariant, hot snapshot budget & `N-1` split invariants |
-| `test_dynamic_quant_cpu` | **PASS** (`12/12`) | **PASS** (`12/12`) | All 15 affine schemes + BF16/F16, lossless HC row promotion, 4 real-checkpoint dry-loads (0 missing/unsupported) |
-| `test_v2_gpu_gates` | **PASS** (`57/57`) | **PASS** (`57/57`) | Embedded metallibs (`5.45 MiB < 8 MiB` cap), AGX occupancy, SIP fallback, zero-swap guard |
+| `test_dynamic_quant_cpu` | **PASS** (`16/16`) | **PASS** (`16/16`) | All 15 affine schemes + BF16/F16, NVFP4 detection, `omlx_oqh` rejection, 7 real-checkpoint dry-loads (4 Qwen4 + 3 Inkling-2 `oQ3e`/`oQ4e`/`oQ6e`) |
+| `test_v2_gpu_gates` | **PASS** (`57/57`) | **PASS** (`57/57`) | Embedded metallibs (`6.48 MiB < 8 MiB` cap), AGX occupancy, SIP fallback, zero-swap guard |
 | `test_tfc_shaders` | **PASS** | **PASS** | Offline TFC shader specialization |
-| `test_m4_dynamic_nax` (`MOMETAL_FORCE_METAL4=1`) | **PASS** (`0` failures) | **PASS** (`0` failures) | Embedded `m4_matmul_m40.metallib` (211,314 B); 51 dense cases, 21 SwiGLU cases, 17 LM-head argmax (`100%` match), 17 direct MoE schemes, 15 end-to-end `q4m::Moe` prefill runs |
+| `test_m4_dynamic_nax` (`MOMETAL_FORCE_METAL4=1`) | **PASS** (`0` failures) | **PASS** (`0` failures) | Embedded `m4_matmul_m40.metallib`; 51 dense cases, 21 SwiGLU cases, 17 LM-head argmax (`100%` match), 17 direct MoE schemes, 15 end-to-end `q4m::Moe` prefill runs |
+| `test_inkling2_dynamic` (`MTL_DEBUG_LAYER=1`, `M4=1`) | **PASS** (`5/5`) | **PASS** (`5/5`) | All 17 schemes embed/dense/MoE M3+M4-NAX parity, native vs oMLX E2E parity (`arg_nat == arg_omlx`), hot RAM snapshots (`M=1 err=0.00e+00`) & `rewind_to` exact guard |
 | `test_qwen4_vision` | **PASS** (`34/34`, incl. `MTL_DEBUG_LAYER=1`) | **PASS** (`34/34`) | Lazy detect (`loaded=false`), 5D vs 2D Conv3d parity, 3D M-RoPE FP64 parity (`max_q_err=1e-6`), 1D bit-identity (`memcmp == 0`), `rewind_to` & `MICACHE3` v2 post-load parity (`0.000000`) |
 | `test_kernels_core` / `test_kernels_parity` | **PASS** | **PASS** | Metal core & parity kernels |
 | `test_qwen4_qsa` / `test_e2e_synthetic` / `python_syntax` | **PASS** (incl. `MTL_DEBUG_LAYER=1`) | **PASS** | QSA sparse attention, synthetic E2E (`10/10`), Python syntax |
