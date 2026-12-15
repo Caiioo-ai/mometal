@@ -583,6 +583,144 @@ void test_reference_checkpoints(const std::string& ref_root) {
         check(r.ok && r.missing_count == 0 && r.unsupported_count == 0 && r.total_checked > 500,
               "dry_load_" + name, r.err);
     }
+
+    // Verify oMLX Flint/trellis (`omlx_oqh`) is cleanly rejected with an actionable message,
+    // while `nvfp4` (bits=4, group_size=16) is cleanly recognized.
+    {
+        bool oqh_rejected = false;
+        try {
+            const mi::Json bad = mi::JsonParser(
+                R"({"quantization":{"bits":4,"group_size":64,"mode":"affine","model.layers.20.mlp.experts.w13":{"bits":4,"group_size":64,"mode":"omlx_oqh"}}})"
+            ).parse();
+            (void)mi::QuantConfigMap::from_json(bad);
+        } catch (const std::runtime_error& ex) {
+            oqh_rejected = (std::string(ex.what()).find("trellis") != std::string::npos ||
+                            std::string(ex.what()).find("omlx_oqh") != std::string::npos);
+        }
+        check(oqh_rejected, "quant_config_rejects_omlx_oqh_trellis");
+    }
+
+    // Real-checkpoint dry-load for Inkling-2-Mini oMLX dynamic-quant (`oQ3e`, `oQ4e`, `oQ6e`) checkpoints.
+    const std::vector<std::string> ink_names = {
+        "mlx-inkling2-oQ3e-mtp",
+        "mlx-inkling2-oQ4e-mtp",
+        "mlx-inkling2-oQ6e-mtp",
+    };
+    for (const std::string& name : ink_names) {
+        const std::string dir = ref_root + "/" + name;
+        DryLoadResult res;
+        auto read_json = [](const std::string& p) -> mi::Json {
+            std::ifstream f(p, std::ios::binary);
+            if (!f) throw std::runtime_error("cannot open " + p);
+            std::stringstream ss;
+            ss << f.rdbuf();
+            return mi::JsonParser(ss.str()).parse();
+        };
+        const mi::Json root_cfg = read_json(dir + "/config.json");
+        const mi::Json idx      = read_json(dir + "/model.safetensors.index.json");
+        const mi::QuantConfigMap qcfg = mi::QuantConfigMap::from_json(root_cfg);
+        const mi::Json& tc = root_cfg["text_config"];
+        const uint32_t D = static_cast<uint32_t>(tc["hidden_size"].as_int(2304));
+        const uint32_t n_layers = static_cast<uint32_t>(tc["num_hidden_layers"].as_int(24));
+        const uint32_t q_dim = static_cast<uint32_t>(tc["num_attention_heads"].as_int(24) * tc["head_dim"].as_int(128));
+        const uint32_t I = static_cast<uint32_t>(tc["intermediate_size"].as_int(1152));
+        std::set<uint32_t> local_ids;
+        for (const auto& lid : tc["local_layer_ids"].as_array()) {
+            local_ids.insert(static_cast<uint32_t>(lid.as_int()));
+        }
+
+        std::set<std::string> keys;
+        std::set<std::string> quantized_prefixes;
+        for (const auto& [raw_k, _] : idx["weight_map"].as_object()) {
+            if (raw_k.rfind("vision_tower.", 0) == 0 || raw_k.rfind("model.visual.", 0) == 0) continue;
+            keys.insert(raw_k);
+            if (raw_k.size() > 7u && raw_k.compare(raw_k.size() - 7u, 7u, ".scales") == 0) {
+                quantized_prefixes.insert(raw_k.substr(0, raw_k.size() - 7u));
+            }
+        }
+        std::set<std::string> visited_prefixes;
+
+        auto verify_ink_tensor = [&](const std::string& prefix, uint32_t expected_in) {
+            const bool has_w  = keys.count(prefix + ".weight") != 0;
+            const bool has_s  = keys.count(prefix + ".scales") != 0;
+            const bool has_b  = keys.count(prefix + ".biases") != 0;
+            const bool has_gs = keys.count(prefix + ".global_scale") != 0;
+            if (!has_w) {
+                ++res.missing_count; res.ok = false;
+                if (res.err.empty()) res.err = "missing " + prefix + ".weight";
+                return;
+            }
+            visited_prefixes.insert(prefix);
+            ++res.total_checked;
+            if (has_gs) {
+                if (!has_s || !qcfg.is_nvfp4(prefix)) {
+                    ++res.unsupported_count; res.ok = false;
+                    if (res.err.empty()) res.err = "invalid nvfp4 tensor " + prefix;
+                    return;
+                }
+                ++res.spec_hist["nvfp4_g16"];
+                return;
+            }
+            if (!has_s && !has_b) {
+                ++res.spec_hist["bf16"];
+                return;
+            }
+            if (has_s != has_b) {
+                ++res.unsupported_count; res.ok = false;
+                if (res.err.empty()) res.err = "half-quantized " + prefix;
+                return;
+            }
+            mi::QuantSpec cfg_sp = qcfg.default_spec();
+            if (auto ov = qcfg.find_override(prefix)) cfg_sp = *ov;
+            if (!cfg_sp.valid() || (expected_in % cfg_sp.group_size) != 0u) {
+                ++res.unsupported_count; res.ok = false;
+                if (res.err.empty()) res.err = "invalid spec for " + prefix;
+                return;
+            }
+            const int64_t w_words = static_cast<int64_t>((static_cast<uint64_t>(expected_in) * cfg_sp.bits) / 32ull);
+            const int64_t scale_groups = static_cast<int64_t>(expected_in / cfg_sp.group_size);
+            mi::QuantSpec resolved{};
+            const uint32_t got_in = qcfg.resolve_in_dim(prefix, w_words, scale_groups, expected_in, &resolved);
+            if (got_in != expected_in || resolved != cfg_sp) {
+                ++res.unsupported_count; res.ok = false;
+                if (res.err.empty()) res.err = "resolve_in_dim mismatch for " + prefix;
+            }
+            ++res.spec_hist[resolved.describe()];
+        };
+
+        verify_ink_tensor("model.embed", D);
+        verify_ink_tensor("lm_head", D);
+        for (uint32_t L = 0u; L < n_layers; ++L) {
+            const std::string lp = "model.layers." + std::to_string(L);
+            if (local_ids.count(L)) {
+                verify_ink_tensor(lp + ".attn.in_proj", D);
+            } else {
+                verify_ink_tensor(lp + ".attn.q_proj", D);
+                verify_ink_tensor(lp + ".attn.k_proj", D);
+                verify_ink_tensor(lp + ".attn.v_proj", D);
+            }
+            verify_ink_tensor(lp + ".attn.o_proj", q_dim);
+            verify_ink_tensor(lp + ".mlp.experts.w13", D);
+            verify_ink_tensor(lp + ".mlp.experts.w2", I);
+        }
+        for (const std::string& qp : quantized_prefixes) {
+            if (!visited_prefixes.count(qp)) {
+                ++res.unsupported_count; res.ok = false;
+                if (res.err.empty()) res.err = "unaccounted quantized tensor: " + qp;
+            }
+        }
+        std::printf("  [%s] checked=%d missing=%d unsupported=%d {",
+                    name.c_str(), res.total_checked, res.missing_count, res.unsupported_count);
+        bool first = true;
+        for (const auto& [k, v] : res.spec_hist) {
+            if (!first) std::printf(", ");
+            std::printf("%s:%d", k.c_str(), v);
+            first = false;
+        }
+        std::printf("}\n");
+        check(res.ok && res.missing_count == 0 && res.unsupported_count == 0 && res.total_checked >= 100,
+              "dry_load_" + name, res.err);
+    }
 }
 
 // Binary golden format written by `tests/verify_mlx_cpu_golden.py`:

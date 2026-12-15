@@ -436,6 +436,16 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_m4_dynamic_nax COMMAND test_m4_dynamic_nax)
 
+    # Inkling-2 dynamic-quant, dual native/oMLX loader, Metal 4.0 NAX MoE, and hot RAM snapshot parity suite.
+    add_executable(test_inkling2_dynamic tests/test_inkling2_dynamic.mm)
+    target_link_libraries(test_inkling2_dynamic PRIVATE mometal_core)
+    mometal_target_defaults(test_inkling2_dynamic)
+    target_compile_options(test_inkling2_dynamic PRIVATE -Werror)
+    if(TARGET mometal_shaders)
+        add_dependencies(test_inkling2_dynamic mometal_shaders)
+    endif()
+    add_test(NAME test_inkling2_dynamic COMMAND test_inkling2_dynamic)
+
     # Kernel tests: compile the shaders from source and compare kernels with CPU references. No model weights.
     foreach(_test IN ITEMS test_kernels_core test_kernels_parity)
         add_executable(${_test} tests/${_test}.mm)

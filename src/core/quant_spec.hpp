@@ -106,6 +106,10 @@ public:
     // Returns true if config.json explicitly marked this tensor as unquantized (`false`).
     bool is_explicitly_unquantized(const std::string& prefix) const;
 
+    // Returns true if config.json marked this tensor (or default mode) as MLX NVFP4 (4-bit, group_size=16).
+    bool is_nvfp4(const std::string& prefix) const;
+    size_t num_nvfp4_overrides() const noexcept { return nvfp4_keys_.size(); }
+
     // Resolves the exact QuantSpec for a quantized tensor given its prefix name, packed uint32
     // weight inner dimension (`w_words`), scales inner dimension (`scale_groups`), and optional
     // known logical `in_dim` (`expected_in_dim == 0` when unknown). Cross-checks config against
@@ -128,6 +132,7 @@ private:
     std::string mode_ = "affine";
     std::unordered_map<std::string, QuantSpec> overrides_;
     std::unordered_set<std::string> unquantized_keys_;
+    std::unordered_set<std::string> nvfp4_keys_;
 };
 
 // Human-readable summary of all quantization specs used in a loaded model
