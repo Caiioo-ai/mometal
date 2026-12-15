@@ -592,17 +592,20 @@ public:
     bool save(Model& model, const std::vector<int>& tokens,
               const std::vector<uint64_t>& image_hashes = {},
               size_t min_advance_tokens = 0,
-              bool skip_if_busy = false) const {
+              bool skip_if_busy = false,
+              bool scale_advance_with_len = true) const {
         if (dir_.empty() || tokens.empty()) return false;
         // With skip_if_busy, drop this save while the previous one is still writing, so the caller does not wait.
         if (skip_if_busy && model.has_pending_save()) return false;
 
         uint64_t mhash = compute_model_hash(model.info());
 
-        // The advance threshold grows with the context (tokens / 8), so a long context, whose checkpoint
-        // is large, is not rewritten every min_advance_tokens.
+        // For automatic/unmarked checkpoints, scale the advance threshold with context length
+        // (tokens / 8) so long contexts are not rewritten every min_advance_tokens. Explicit
+        // cross-turn cache_control breakpoints pass `scale_advance_with_len = false` so a
+        // reusable pre-volatile boundary advancing by >= min_advance_tokens is always persisted.
         const size_t eff_min_adv = (min_advance_tokens > 0)
-            ? std::max(min_advance_tokens, tokens.size() / 8u)
+            ? (scale_advance_with_len ? std::max(min_advance_tokens, tokens.size() / 8u) : min_advance_tokens)
             : 0u;
         if (eff_min_adv > 0) {
             size_t prev_len = longest_saved_prefix_within(mhash, tokens, image_hashes, eff_min_adv,

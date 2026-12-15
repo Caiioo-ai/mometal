@@ -138,6 +138,15 @@ inline bool should_split_n_minus_1_snapshot(int tail_len, size_t prompt_len, boo
     return tail_len >= 2 && prompt_len >= 32u && !last_tok_is_img;
 }
 
+// Whether an explicit cache_control breakpoint sits at the prompt tail (within `tail_margin` tokens
+// of `prompt_len`, e.g. the final user message after a per-turn volatile tail). When an earlier
+// interior explicit cache_control breakpoint exists in the prompt, tail breakpoints serve only
+// in-turn continuations (pin_priority=1, RAM-only) so they never evict the reusable cross-turn
+// pre-volatile breakpoint (pin_priority=2) from RAM or disk.
+inline bool is_prompt_tail_breakpoint(size_t bp, size_t prompt_len, size_t tail_margin = 64u) noexcept {
+    return bp < prompt_len && (prompt_len - bp) <= tail_margin;
+}
+
 // Selects a target slot index in a snapshot ring:
 //   1. Oldest invalidated slot first,
 //   2. Appends a fresh slot up to `max_slots`,

@@ -497,6 +497,20 @@ static bool test_ram_snapshot_and_disk_micache3(MetalContext& ctx, const std::st
     CHECK(diff_disk < 0.05f, "Disk MICACHE3 restore diverged: max_diff=%.5f", diff_disk);
     CHECK(am_disk == am_ref, "Disk MICACHE3 argmax mismatch: %d vs %d", am_disk, am_ref);
 
+    // 4. Verify explicit interior breakpoint disk saves bypass the tokens/8 scaling throttle.
+    //    At pos=44 (+4 beyond 40): scaled advance requires max(4, 44/8=5)=5 (skipped), while
+    //    unscaled explicit advance requires 4 (persisted).
+    m.reset();
+    (void)m.forward(branch_b.data(), 44, &am_disk);
+    std::vector<int> prefix44(branch_b.begin(), branch_b.begin() + 44);
+    CHECK(!pcm.save(m, prefix44, {}, /*min_advance_tokens=*/4, /*skip_if_busy=*/false,
+                    /*scale_advance_with_len=*/true),
+          "Expected scaled advance (44/8=5 > 4) to suppress save");
+    CHECK(pcm.save(m, prefix44, {}, /*min_advance_tokens=*/4, /*skip_if_busy=*/false,
+                   /*scale_advance_with_len=*/false),
+          "Expected unscaled explicit cache_control save to persist at +4 advance");
+    m.wait_pending_save();
+
     std::printf("    RAM restore diff=%.5f, Disk MICACHE3 restore diff=%.5f (argmax=%d)\n",
                 diff_ram, diff_disk, am_ref);
     return true;

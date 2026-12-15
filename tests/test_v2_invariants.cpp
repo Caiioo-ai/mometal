@@ -817,6 +817,14 @@ void test_wave5a_state_radix_and_io() {
         check(!mi::state_bank::should_split_n_minus_1_snapshot(1, 42825u, false), "state_bank_no_split_tail_1");
         check(!mi::state_bank::should_split_n_minus_1_snapshot(10, 31u, false), "state_bank_no_split_tiny_prompt");
         check(!mi::state_bank::should_split_n_minus_1_snapshot(177, 42825u, true), "state_bank_no_split_trailing_image");
+
+        // Prompt-tail breakpoint classification: final-message breakpoints (e.g. N-2 after volatile
+        // <turn_context>) are distinguished from interior cross-turn breakpoints (e.g. N-2200 before
+        // <turn_context>) so tail breakpoints stay RAM-only pin_priority=1.
+        check(mi::state_bank::is_prompt_tail_breakpoint(25479u, 25481u), "state_bank_tail_bp_n_minus_2");
+        check(mi::state_bank::is_prompt_tail_breakpoint(25417u, 25481u), "state_bank_tail_bp_edge_64");
+        check(!mi::state_bank::is_prompt_tail_breakpoint(23260u, 25481u), "state_bank_interior_bp_pre_volatile");
+        check(!mi::state_bank::is_prompt_tail_breakpoint(25481u, 25481u), "state_bank_tail_bp_at_end_false");
     }
 
     // 6. Unified ANE format preference policy across M1-M3, M4+, and unknown arch.

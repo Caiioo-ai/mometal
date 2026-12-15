@@ -1273,25 +1273,47 @@ bool GenerationRequest::run_locked() {
 
                     // Snapshot cut points inside the prefill:
                     // (a) the leading system+tools prefix (pin_priority=2, also saved to disk when long enough)
-                    // (b) explicit cache_control breakpoints (pin_priority=2)
+                    // (b) explicit cache_control breakpoints:
+                    //     - interior cross-turn breakpoints (before any volatile tail): pin_priority=2,
+                    //       async disk save with flat min_advance_tokens (never suppressed by tokens/8).
+                    //     - prompt-tail breakpoints (within 64 tokens of prompt_ids.size(), after the
+                    //       volatile tail) when an interior breakpoint already exists: pin_priority=1,
+                    //       RAM-only so they help in-turn tool continuations without evicting reusable
+                    //       cross-turn breakpoints from RAM or the disk cache.
                     struct PrefillCut {
                         int pos = 0;
                         bool save_disk = false;
                         int pin_priority = 2;
                         bool explicit_cache_control = false;
+                        bool scale_disk_advance = true;
                     };
+                    size_t max_interior_explicit_bp = 0u;
+                    for (size_t bp : cache_breakpoints) {
+                        if (bp >= 16u && bp < prompt_ids.size() &&
+                            !mi::state_bank::is_prompt_tail_breakpoint(bp, prompt_ids.size())) {
+                            max_interior_explicit_bp = std::max(max_interior_explicit_bp, bp);
+                        }
+                    }
+                    const bool has_interior_explicit_bp = (max_interior_explicit_bp > 0u);
+                    const bool has_recent_interior_bp = has_interior_explicit_bp &&
+                        ((prompt_ids.size() - max_interior_explicit_bp) <= 8192u);
+
                     std::vector<PrefillCut> cuts;
                     if (is_chat && sys_prefix_len >= 128 && sys_prefix_len < prompt_ids.size() &&
                         static_cast<int>(sys_prefix_len) > start_idx) {
                         bool save_sys_disk = st.disk_cache.enabled() &&
                                              static_cast<int>(sys_prefix_len) >= st.cfg.min_disk_cache_tokens;
-                        cuts.push_back(PrefillCut{static_cast<int>(sys_prefix_len), save_sys_disk, 2, false});
+                        cuts.push_back(PrefillCut{static_cast<int>(sys_prefix_len), save_sys_disk, 2, false, true});
                     }
                     for (size_t bp : cache_breakpoints) {
                         if (bp >= 16 && bp < prompt_ids.size() && static_cast<int>(bp) > start_idx) {
-                            bool save_bp_disk = st.disk_cache.enabled() &&
-                                                static_cast<int>(bp) >= st.cfg.min_disk_cache_tokens;
-                            cuts.push_back(PrefillCut{static_cast<int>(bp), save_bp_disk, 2, true});
+                            const bool is_tail_bp = has_interior_explicit_bp &&
+                                mi::state_bank::is_prompt_tail_breakpoint(bp, prompt_ids.size());
+                            const bool save_bp_disk = !is_tail_bp && st.disk_cache.enabled() &&
+                                                      static_cast<int>(bp) >= st.cfg.min_disk_cache_tokens;
+                            const int pin_prio = is_tail_bp ? 1 : 2;
+                            const bool scale_adv = is_tail_bp;
+                            cuts.push_back(PrefillCut{static_cast<int>(bp), save_bp_disk, pin_prio, true, scale_adv});
                         }
                     }
                     std::sort(cuts.begin(), cuts.end(), [](const PrefillCut& a, const PrefillCut& b) { return a.pos < b.pos; });
@@ -1302,10 +1324,16 @@ bool GenerationRequest::run_locked() {
                             merged_cuts.back().pin_priority = std::max(merged_cuts.back().pin_priority, c.pin_priority);
                             merged_cuts.back().explicit_cache_control =
                                 merged_cuts.back().explicit_cache_control || c.explicit_cache_control;
+                            merged_cuts.back().scale_disk_advance =
+                                merged_cuts.back().scale_disk_advance && c.scale_disk_advance;
                         } else if (!merged_cuts.empty() && (c.pos - merged_cuts.back().pos) < 64) {
                             const bool merge_cc = merged_cuts.back().explicit_cache_control || c.explicit_cache_control;
+                            const int merge_prio = std::max(merged_cuts.back().pin_priority, c.pin_priority);
+                            const bool merge_scale = merged_cuts.back().scale_disk_advance && c.scale_disk_advance;
                             if (c.save_disk && !merged_cuts.back().save_disk) merged_cuts.back() = c;
                             merged_cuts.back().explicit_cache_control = merge_cc;
+                            merged_cuts.back().pin_priority = merge_prio;
+                            merged_cuts.back().scale_disk_advance = merge_scale;
                         } else {
                             merged_cuts.push_back(c);
                         }
@@ -1440,7 +1468,8 @@ bool GenerationRequest::run_locked() {
                         bool cut_disk_saved = false;
                         if (cut.save_disk) {
                             cut_disk_saved = st.disk_cache.save(st.model, seg_toks, seg_hashes,
-                                                                /*min_advance_tokens=*/512, /*skip_if_busy=*/true);
+                                                                /*min_advance_tokens=*/512, /*skip_if_busy=*/true,
+                                                                /*scale_advance_with_len=*/cut.scale_disk_advance);
                         }
                         if (cut.explicit_cache_control && (cut_ram_saved || cut_disk_saved)) {
                             max_cache_created_pos = std::max(max_cache_created_pos, cur_pos);
@@ -1480,7 +1509,7 @@ bool GenerationRequest::run_locked() {
                                 if (static_cast<int>(prompt_ids.size() - 1) == st.model.position()) {
                                     std::vector<int> pre_toks(prompt_ids.begin(), prompt_ids.end() - 1);
                                     (void)st.model.save_ram_snapshot(pre_toks, req_image_hashes, /*pin_priority=*/1);
-                                    if (st.disk_cache.enabled() && tail_len >= st.cfg.min_disk_cache_tokens) {
+                                    if (!has_recent_interior_bp && st.disk_cache.enabled() && tail_len >= st.cfg.min_disk_cache_tokens) {
                                         (void)st.disk_cache.save(st.model, pre_toks, req_image_hashes,
                                                                  /*min_advance_tokens=*/512, /*skip_if_busy=*/true);
                                     }
