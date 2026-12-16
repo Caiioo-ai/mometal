@@ -10,6 +10,7 @@
   - **Register-direct zero-`sKV` QSA kernels:** Unpacks paged KV directly into registers without threadgroup KV staging (`2.9–5.2 KB` TG memory), using `BK=16` 2-way ILP for decode/splits and `BK=32` for prefill.
 - **4-stream HyperConnections (`HC=4`) & 256-expert MoE (`K=8` + shared):**
   - Register-direct MMA kernels eliminate the `M = 3..8` speculative verification cliff across PLE (`M=5..8`), fused multi-segment branch inputs, fused output+HC inject, LM head (`M=3..8`), and fused MoE router + shared SwiGLU (`q4d_moe_router_nb`, flat `~0.34 ms` across 40 cold layers for `M = 3..8`).
+  - HyperConn uses the widest small-batch row block supported by both projections for their respective weight alignments and quantization schemes. On the M1 Max, the unaligned two-row Q4 down projection allows 448 threads per threadgroup and needs 512, so it runs as two single-row blocks. The aligned pair can still run together. Set `MOMETAL_HC_SMALL_BLOCK=1` to force single-row blocks or use a limit of 2–4 (default 4). This limit applies only to batches routed to the small path by `MOMETAL_HC_SMALL_MAX` (default 2). Different widths can round differently.
 - **3-gram Per-Layer Embeddings (PLE):** The `~11.5 GB` n-gram table stays unwired via CPU `mmap(MADV_RANDOM)` so wired GPU weights remain `~18.2 GB`.
 
 ## Speculative Decoding (DFlash 2 + DynHorizon + PLD + MTP)
